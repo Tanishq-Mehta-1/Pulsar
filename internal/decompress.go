@@ -15,10 +15,16 @@ type JobDecompress struct {
 	OutputDir string
 }
 
+type SpanWriteTarget struct {
+	DstFile       *os.File
+	DstOffset     int64
+	OffsetInChunk uint32
+	Length        uint32
+}
+
 type JobDecompressChunk struct {
-	Chunk     ChunkEntry
-	DstFile   *os.File
-	Dstoffset int64
+	Chunk   ChunkEntry
+	Targets []SpanWriteTarget
 }
 
 func DecompressFile(
@@ -152,8 +158,9 @@ func DecompressChunk(
 			}
 
 		default:
-			return fmt.Errorf("DECOMPRESS::invalid chunk compression method: %d, fileID: %d\n", job.Chunk.CompressionMethod, job.Chunk.FileID)
+			return fmt.Errorf("DECOMPRESS::invalid chunk compression method: %d\n", job.Chunk.CompressionMethod)
 		}
+
 	case CodecZstd:
 
 		dst := getChunkBuffer(int(job.Chunk.OriginalSize))
@@ -183,16 +190,17 @@ func DecompressChunk(
 	}
 
 	if crc32.ChecksumIEEE(data) != job.Chunk.Checksum {
-		return fmt.Errorf("DECOMPRESS::invalid checksum for ChunkID: %d, FileID: %d", job.Chunk.ChunkIndex, job.Chunk.FileID)
+		return fmt.Errorf("DECOMPRESS::invalid checksum for ChunkID: %d", job.Chunk.ChunkID)
 	}
 
-	n, err := job.DstFile.WriteAt(data, job.Dstoffset)
-	if err != nil {
-		return fmt.Errorf("DECOMPRESS::%v", err)
-	}
-
-	if uint64(n) != job.Chunk.OriginalSize {
-		return fmt.Errorf("DECOMPRESS::wrote %d bytes instead of %d", n, job.Chunk.OriginalSize)
+	for _, t := range job.Targets {
+		n, err := t.DstFile.WriteAt(data[t.OffsetInChunk:t.OffsetInChunk+t.Length], t.DstOffset)
+		if err != nil {
+			return fmt.Errorf("DECOMPRESS::%w", err)
+		}
+		if uint32(n) != t.Length {
+			return fmt.Errorf("DECOMPRESS::wrote %d bytes instead of %d", n, t.Length)
+		}
 	}
 
 	return nil

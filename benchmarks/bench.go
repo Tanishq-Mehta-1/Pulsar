@@ -25,6 +25,7 @@ type Result struct {
 	ShowDyn     bool
 	ArchiveSize int64
 	Compress    time.Duration
+	CompressIQR time.Duration
 	Extract     time.Duration
 	MeanRAMMB   float64
 	MaxRAMMB    float64
@@ -42,10 +43,50 @@ type RunMetrics struct {
 	MaxDiskMBS  float64
 }
 
-type Benchmark func(archivePath, input, output string, originalSize int64) (RunMetrics, error)
+type Benchmark func(archivePath, input, output string, originalSize int64, cold bool) (RunMetrics, error)
+
+const posixFadvDontNeed = 4 // POSIX_FADV_DONTNEED on Linux
+
+// evictFileCache tells the Linux kernel to drop cached pages for a single file.
+func evictFileCache(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _, _ = syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, posixFadvDontNeed, 0, 0)
+}
+
+// dropKernelCaches drops page cache, dentries, and inodes if running as root.
+func dropKernelCaches() bool {
+	_ = exec.Command("sync").Run()
+	return os.WriteFile("/proc/sys/vm/drop_caches", []byte("3\n"), 0644) == nil
+}
+
+// evictTreeCache flushes page cache for every file in a directory (or drops globally if root).
+func evictTreeCache(root string) {
+	if dropKernelCaches() {
+		return
+	}
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			evictFileCache(path)
+		}
+		return nil
+	})
+}
+
+func evictArchive(path string, cold bool) {
+	if !cold {
+		return
+	}
+	if !dropKernelCaches() {
+		evictFileCache(path)
+	}
+}
 
 // sampleProcessTreeRSSMB reads VmRSS from /proc/<pid>/status for the root process
-// and any child processes (such as tar -> zstd/pigz) on Linux.
+// and any child processes on Linux.
 func sampleProcessTreeRSSMB(rootPID int) float64 {
 	var totalKB float64
 
@@ -68,7 +109,6 @@ func sampleProcessTreeRSSMB(rootPID int) float64 {
 		return 0
 	}
 
-	// BFS across child PIDs via /proc/<pid>/task/<tid>/children
 	queue := []int{rootPID}
 	seen := map[int]bool{rootPID: true}
 	for len(queue) > 0 {
@@ -154,7 +194,6 @@ func maxRSSMB(cmd *exec.Cmd) float64 {
 		return 0
 	}
 	if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil {
-		// On Linux, Maxrss is reported in kilobytes.
 		return float64(ru.Maxrss) / 1024.0
 	}
 	return 0
@@ -197,7 +236,6 @@ func runCommandMonitored(dir, name string, fallbackDiskBytes int64, args ...stri
 		done        = make(chan struct{})
 	)
 
-	// Take an immediate initial sample before fast commands finish.
 	if r := sampleProcessTreeRSSMB(pid); r > 0 {
 		ramSum += r
 		ramSamples++
@@ -251,7 +289,6 @@ func runCommandMonitored(dir, name string, fallbackDiskBytes int64, args ...stri
 		return phaseStats{}, fmt.Errorf("%s %v: %w\n%s", name, args, waitErr, outBuf.String())
 	}
 
-	// Reconcile with kernel rusage MaxRSS so sub-10ms commands still report accurate peak RAM.
 	rusagePeak := maxRSSMB(cmd)
 	mu.Lock()
 	if rusagePeak > peakRAM {
@@ -262,8 +299,6 @@ func runCommandMonitored(dir, name string, fallbackDiskBytes int64, args ...stri
 		meanRAM = ramSum / float64(ramSamples)
 	}
 
-	// Calculate mean disk throughput (MB/s); fall back to logical bytes read+written
-	// if /proc/<pid>/io isn't exposed or command finished before first sample.
 	effectiveDiskBytes := float64(totalDiskB)
 	if effectiveDiskBytes == 0 && fallbackDiskBytes > 0 {
 		effectiveDiskBytes = float64(fallbackDiskBytes)
@@ -313,9 +348,6 @@ func requireTools(names ...string) map[string]bool {
 	for _, name := range names {
 		_, err := exec.LookPath(name)
 		available[name] = err == nil
-		if err != nil {
-			fmt.Printf("Skipping benchmarks requiring %q (not found in PATH)\n", name)
-		}
 	}
 	return available
 }
@@ -339,14 +371,14 @@ func fileSHA256(path string) ([32]byte, error) {
 func collectManifest(root string) (map[string][32]byte, error) {
 	manifest := make(map[string][32]byte)
 	base := filepath.Base(filepath.Clean(root))
-	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("benchmark dataset contains symlink: %s", path)
 		}
-		if !info.Mode().IsRegular() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, path)
@@ -378,7 +410,7 @@ func verifyExtracted(manifest map[string][32]byte, outputDir string) error {
 	return nil
 }
 
-func runPulsar(binary, archivePath, input, output string, originalSize int64, version int, codec string, chunkSizeKB, workers int) (RunMetrics, error) {
+func runPulsar(binary, archivePath, input, output string, originalSize int64, cold bool, version int, codec string, chunkSizeKB, workers int) (RunMetrics, error) {
 	_ = os.Remove(archivePath)
 	_ = os.RemoveAll(output)
 
@@ -414,11 +446,12 @@ func runPulsar(binary, archivePath, input, output string, originalSize int64, ve
 	if err != nil {
 		return RunMetrics{}, fmt.Errorf("expected archive %s: %w", actualArchivePath, err)
 	}
-	// Refine fallback disk bytes with exact archive size if /proc/io missed fast runs
 	if compStats.meanDiskMBS == 0 && compStats.elapsed.Seconds() > 0 {
 		compStats.meanDiskMBS = float64(originalSize+info.Size()) / compStats.elapsed.Seconds() / (1024 * 1024)
 		compStats.maxDiskMBS = max(compStats.maxDiskMBS, compStats.meanDiskMBS)
 	}
+
+	evictArchive(actualArchivePath, cold)
 
 	extStats, err := runCommandMonitored(
 		"", binary, originalSize+info.Size(),
@@ -433,7 +466,7 @@ func runPulsar(binary, archivePath, input, output string, originalSize int64, ve
 }
 
 func benchmarkExternal(
-	archivePath, input, output, workDir string, originalSize int64,
+	archivePath, input, output, workDir string, originalSize int64, cold bool,
 	createArgs, extractArgs func(archivePath, input, output string) []string,
 ) (RunMetrics, error) {
 	_ = os.Remove(archivePath)
@@ -449,6 +482,8 @@ func benchmarkExternal(
 	if err != nil {
 		return RunMetrics{}, err
 	}
+
+	evictArchive(archivePath, cold)
 
 	if err := os.MkdirAll(output, 0755); err != nil {
 		return RunMetrics{}, err
@@ -563,7 +598,7 @@ func extractGoZip(archivePath, output string) error {
 	return nil
 }
 
-func benchmarkGoZip(archivePath, input, output string, originalSize int64) (RunMetrics, error) {
+func benchmarkGoZip(archivePath, input, output string, originalSize int64, cold bool) (RunMetrics, error) {
 	_ = os.Remove(archivePath)
 	_ = os.RemoveAll(output)
 
@@ -581,6 +616,8 @@ func benchmarkGoZip(archivePath, input, output string, originalSize int64) (RunM
 	if err != nil {
 		return RunMetrics{}, err
 	}
+
+	evictArchive(archivePath, cold)
 
 	start = time.Now()
 	if err := extractGoZip(archivePath, output); err != nil {
@@ -608,10 +645,12 @@ func benchmarkGoZip(archivePath, input, output string, originalSize int64) (RunM
 	}, nil
 }
 
-func medianDuration(values []time.Duration) time.Duration {
+func medianAndSpreadDuration(values []time.Duration) (time.Duration, time.Duration) {
 	sorted := append([]time.Duration(nil), values...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	return sorted[len(sorted)/2]
+	med := sorted[len(sorted)/2]
+	spread := sorted[len(sorted)-1] - sorted[0]
+	return med, spread
 }
 
 func medianInt64(values []int64) int64 {
@@ -639,21 +678,27 @@ func maxFloat64(values []float64) float64 {
 	return m
 }
 
-func totalSize(root string) (int64, error) {
+func totalSizeAndCount(root string) (int64, int, error) {
 	var total int64
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	var count int
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("benchmark dataset contains symlink: %s", path)
 		}
-		if info.Mode().IsRegular() {
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
 			total += info.Size()
+			count++
 		}
 		return nil
 	})
-	return total, err
+	return total, count, err
 }
 
 func parseIntList(raw string, allowZero bool) ([]int, error) {
@@ -702,15 +747,16 @@ func printResult(r Result, originalSize int64) {
 	if r.Workers > 0 {
 		workersCol = fmt.Sprintf("%d", r.Workers)
 	}
-	fmt.Printf("%-18s %-8s %-9s %-11.2f %-11.2f %-11.2f %-9.2f %-11.2f %-12.2f %-12.1f %-12.1f %-13.1f %-13.1f\n",
+
+	fmt.Printf("%-18s %-8s %-9s %-11.2f %-10.2f %-9.2f %-11.2f %-9.2f %-11.2f %-12.2f %-11.1f %-11.1f %-13.1f %-13.1f\n",
 		r.Name, workersCol, chunkCol,
 		float64(r.ArchiveSize)/(1024*1024),
-		r.Compress.Seconds(), r.Extract.Seconds(), ratio,
+		r.Compress.Seconds(), r.CompressIQR.Seconds(), r.Extract.Seconds(), ratio,
 		compressSpeed, extractSpeed,
 		r.MeanRAMMB, r.MaxRAMMB, r.MeanDiskMBS, r.MaxDiskMBS)
 }
 
-func runRepeated(name string, workers int, chunkKB int, showDyn bool, runs int, originalSize int64, manifest map[string][32]byte,
+func runRepeated(name string, workers int, chunkKB int, showDyn bool, runs int, cold bool, originalSize int64, manifest map[string][32]byte,
 	tempDir, input string, benchmark Benchmark) error {
 	var compressTimes, extractTimes []time.Duration
 	var archiveSizes []int64
@@ -726,6 +772,11 @@ func runRepeated(name string, workers int, chunkKB int, showDyn bool, runs int, 
 	}
 
 	for run := 0; run < runs; run++ {
+		if cold {
+			runtime.GC()
+			evictTreeCache(input)
+		}
+
 		archivePath := filepath.Join(tempDir, fmt.Sprintf("bench-%s-%d.archive", safeID, run))
 		output := filepath.Join(tempDir, fmt.Sprintf("out-%s-%d", safeID, run))
 
@@ -734,7 +785,7 @@ func runRepeated(name string, workers int, chunkKB int, showDyn bool, runs int, 
 			defer os.RemoveAll(output)
 			defer os.Remove(archivePath)
 
-			m, err := benchmark(archivePath, input, output, originalSize)
+			m, err := benchmark(archivePath, input, output, originalSize, cold)
 			if err != nil {
 				runErr = fmt.Errorf("%s run %d: %w", name, run+1, err)
 				return
@@ -758,14 +809,18 @@ func runRepeated(name string, workers int, chunkKB int, showDyn bool, runs int, 
 		}
 	}
 
+	medComp, spreadComp := medianAndSpreadDuration(compressTimes)
+	medExt, _ := medianAndSpreadDuration(extractTimes)
+
 	printResult(Result{
 		Name:        name,
 		Workers:     workers,
 		ChunkKB:     chunkKB,
 		ShowDyn:     showDyn,
 		ArchiveSize: medianInt64(archiveSizes),
-		Compress:    medianDuration(compressTimes),
-		Extract:     medianDuration(extractTimes),
+		Compress:    medComp,
+		CompressIQR: spreadComp,
+		Extract:     medExt,
 		MeanRAMMB:   medianFloat64(meanRAMs),
 		MaxRAMMB:    maxFloat64(maxRAMs),
 		MeanDiskMBS: medianFloat64(meanDisks),
@@ -800,7 +855,7 @@ func parseSelectionSet(raw string, valid []string) (map[string]bool, error) {
 	return selected, nil
 }
 
-func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs map[string]bool, chunkSizes, workerCounts []int, baselines map[string]bool, verify bool, available map[string]bool) error {
+func benchmarkDataset(binaryPath, inputRaw string, runs int, cold bool, versions, codecs map[string]bool, chunkSizes, workerCounts []int, baselines map[string]bool, verify bool, available map[string]bool) error {
 	inputPath, err := filepath.Abs(inputRaw)
 	if err != nil {
 		return err
@@ -810,7 +865,7 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 		return fmt.Errorf("input %q must be an existing directory", inputRaw)
 	}
 
-	originalSize, err := totalSize(inputPath)
+	originalSize, fileCount, err := totalSizeAndCount(inputPath)
 	if err != nil {
 		return err
 	}
@@ -826,22 +881,28 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 		}
 	}
 
+	if cold {
+		runtime.GC()
+		evictTreeCache(inputPath)
+	}
+
 	tempDir, err := os.MkdirTemp("", "pulsar-benchmark-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tempDir)
 
-	fmt.Printf("\nDataset: %s\nOriginal size: %.2f MB\nRuns: %d\nV2 Chunk sizes (KB): %v\n\n",
-		inputPath, float64(originalSize)/(1024*1024), runs, chunkSizes)
-	fmt.Printf("%-18s %-8s %-9s %-11s %-11s %-11s %-9s %-11s %-12s %-12s %-12s %-13s %-13s\n",
-		"Format", "Workers", "Chunk KB", "Archive MB", "Compress s", "Extract s",
+	fmt.Printf("\nDataset: %s (%d files)\nOriginal size: %.2f MB\nRuns: %d (cold-cache: %v)\nV2 Chunk sizes (KB): %v\n\n",
+		inputPath, fileCount, float64(originalSize)/(1024*1024), runs, cold, chunkSizes)
+
+	fmt.Printf("%-18s %-8s %-9s %-11s %-10s %-9s %-11s %-9s %-11s %-12s %-11s %-11s %-13s %-13s\n",
+		"Format", "Workers", "Chunk KB", "Archive MB", "Compress s", "Spread s", "Extract s",
 		"Ratio %", "Comp MB/s", "Extract MB/s",
 		"Mean RAM MB", "Max RAM MB", "Mean Disk MB/s", "Max Disk MB/s")
 
 	pulsarBench := func(version int, codec string, cKB, workers int) Benchmark {
-		return func(a, i, o string, origSize int64) (RunMetrics, error) {
-			return runPulsar(binaryPath, a, i, o, origSize, version, codec, cKB, workers)
+		return func(a, i, o string, origSize int64, isCold bool) (RunMetrics, error) {
+			return runPulsar(binaryPath, a, i, o, origSize, isCold, version, codec, cKB, workers)
 		}
 	}
 
@@ -857,7 +918,7 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 		for _, codec := range codecList {
 			for _, workers := range workerCounts {
 				name := fmt.Sprintf("PulsarV1-%s", codec)
-				if err := runRepeated(name, workers, 0, false, runs, originalSize, manifest, tempDir, inputPath, pulsarBench(1, codec, 0, workers)); err != nil {
+				if err := runRepeated(name, workers, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, pulsarBench(1, codec, 0, workers)); err != nil {
 					return err
 				}
 			}
@@ -871,7 +932,7 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 			for _, codec := range codecList {
 				for _, workers := range workerCounts {
 					name := fmt.Sprintf("PulsarV2-%s", codec)
-					if err := runRepeated(name, workers, cKB, showDyn, runs, originalSize, manifest, tempDir, inputPath, pulsarBench(2, codec, cKB, workers)); err != nil {
+					if err := runRepeated(name, workers, cKB, showDyn, runs, cold, originalSize, manifest, tempDir, inputPath, pulsarBench(2, codec, cKB, workers)); err != nil {
 						return err
 					}
 				}
@@ -883,23 +944,30 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 
 	// Reference baselines
 	if baselines["gozip"] {
-		if err := runRepeated("Go ZIP", 1, 0, false, runs, originalSize, manifest, tempDir, inputPath, benchmarkGoZip); err != nil {
+		if err := runRepeated("Go ZIP", 1, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, benchmarkGoZip); err != nil {
 			return err
 		}
 	}
 
 	if baselines["zip"] && available["zip"] && available["unzip"] {
-		bench := func(a, i, o string, origSize int64) (RunMetrics, error) {
-			return benchmarkExternal(a, i, o, parent, origSize,
+		bench := func(a, i, o string, origSize int64, isCold bool) (RunMetrics, error) {
+			return benchmarkExternal(a, i, o, parent, origSize, isCold,
 				func(a, _, _ string) []string { return []string{"zip", "-q", "-r", "-6", a, base} },
 				func(a, _, o string) []string { return []string{"unzip", "-q", a, "-d", o} })
 		}
-		if err := runRepeated("System ZIP", 1, 0, false, runs, originalSize, manifest, tempDir, inputPath, bench); err != nil {
+		if err := runRepeated("System ZIP", 1, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, bench); err != nil {
 			return err
 		}
 	}
 
-	if (baselines["7z-deflate"] || baselines["7z-lzma2"]) && available["7z"] {
+	// Multi-threaded 7z / 7zz baselines (parallel directory walk + parallel block compression)
+	sevenZipBin := ""
+	if available["7zz"] {
+		sevenZipBin = "7zz"
+	} else if available["7z"] {
+		sevenZipBin = "7z"
+	}
+	if sevenZipBin != "" {
 		for _, mode := range []struct {
 			key  string
 			name string
@@ -907,59 +975,61 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 		}{
 			{"7z-deflate", "7z Deflate", []string{"-tzip", "-mm=Deflate", "-mx=6", "-mmt=on"}},
 			{"7z-lzma2", "7z LZMA2", []string{"-t7z", "-m0=lzma2", "-mx=5", "-mmt=on"}},
+			{"7z-zstd", "7z Zstd", []string{"-t7z", "-m0=zstd", "-mx=3", "-mmt=on"}},
 		} {
 			if !baselines[mode.key] {
 				continue
 			}
 			mode := mode
-			bench := func(a, i, o string, origSize int64) (RunMetrics, error) {
-				return benchmarkExternal(a, i, o, parent, origSize,
+			bench := func(a, i, o string, origSize int64, isCold bool) (RunMetrics, error) {
+				return benchmarkExternal(a, i, o, parent, origSize, isCold,
 					func(a, _, _ string) []string {
-						args := []string{"7z", "a", "-y"}
+						args := []string{sevenZipBin, "a", "-y", "-bd"}
 						args = append(args, mode.args...)
 						return append(args, a, base)
 					},
-					func(a, _, o string) []string { return []string{"7z", "x", "-y", "-o" + o, a} })
+					func(a, _, o string) []string { return []string{sevenZipBin, "x", "-y", "-bd", "-o" + o, a} })
 			}
-			if err := runRepeated(mode.name, 1, 0, false, runs, originalSize, manifest, tempDir, inputPath, bench); err != nil {
+			if err := runRepeated(mode.name, 0, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, bench); err != nil {
 				return err
 			}
 		}
 	}
 
-	if baselines["pigz"] {
-		if available["tar"] && available["pigz"] {
-			bench := func(a, _, o string, origSize int64) (RunMetrics, error) {
-				return benchmarkExternal(a, inputPath, o, parent, origSize,
-					func(a, _, _ string) []string {
-						return []string{"tar", "-I", "pigz -6", "-cf", a, "-C", parent, base}
-					},
-					func(a, _, o string) []string {
-						return []string{"tar", "-I", "pigz -d", "-xf", a, "-C", o}
-					})
-			}
-			if err := runRepeated("tar + pigz", 0, 0, false, runs, originalSize, manifest, tempDir, inputPath, bench); err != nil {
-				return err
-			}
-		} else if available["tar"] && available["gzip"] {
-			bench := func(a, _, o string, origSize int64) (RunMetrics, error) {
-				return benchmarkExternal(a, inputPath, o, parent, origSize,
-					func(a, _, _ string) []string {
-						return []string{"tar", "-czf", a, "-C", parent, base}
-					},
-					func(a, _, o string) []string {
-						return []string{"tar", "-xzf", a, "-C", o}
-					})
-			}
-			if err := runRepeated("tar + gzip", 0, 0, false, runs, originalSize, manifest, tempDir, inputPath, bench); err != nil {
-				return err
-			}
+	// SquashFS (parallel chunked random-access filesystem image)
+	if baselines["squashfs"] && available["mksquashfs"] && available["unsquashfs"] {
+		bench := func(a, i, o string, origSize int64, isCold bool) (RunMetrics, error) {
+			return benchmarkExternal(a, i, o, parent, origSize, isCold,
+				func(a, _, _ string) []string {
+					return []string{"mksquashfs", base, a, "-comp", "zstd", "-Xcompression-level", "3", "-b", "1M", "-no-progress", "-quiet"}
+				},
+				func(a, _, o string) []string {
+					return []string{"unsquashfs", "-f", "-d", filepath.Join(o, base), a}
+				})
+		}
+		if err := runRepeated("SquashFS-zstd", 0, 1024, false, runs, cold, originalSize, manifest, tempDir, inputPath, bench); err != nil {
+			return err
+		}
+	}
+
+	if baselines["pigz"] && available["tar"] && available["pigz"] {
+		bench := func(a, _, o string, origSize int64, isCold bool) (RunMetrics, error) {
+			return benchmarkExternal(a, inputPath, o, parent, origSize, isCold,
+				func(a, _, _ string) []string {
+					return []string{"tar", "-I", "pigz -6", "-cf", a, "-C", parent, base}
+				},
+				func(a, _, o string) []string {
+					return []string{"tar", "-I", "pigz -d", "-xf", a, "-C", o}
+				})
+		}
+		if err := runRepeated("tar + pigz", 0, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, bench); err != nil {
+			return err
 		}
 	}
 
 	if baselines["zstd"] && available["tar"] && available["zstd"] {
-		bench := func(a, _, o string, origSize int64) (RunMetrics, error) {
-			return benchmarkExternal(a, inputPath, o, parent, origSize,
+		bench := func(a, _, o string, origSize int64, isCold bool) (RunMetrics, error) {
+			return benchmarkExternal(a, inputPath, o, parent, origSize, isCold,
 				func(a, _, _ string) []string {
 					return []string{"tar", "-I", "zstd -T0 -3", "-cf", a, "-C", parent, base}
 				},
@@ -967,7 +1037,7 @@ func benchmarkDataset(binaryPath, inputRaw string, runs int, versions, codecs ma
 					return []string{"tar", "-I", "zstd -d", "-xf", a, "-C", o}
 				})
 		}
-		if err := runRepeated("tar + zstd", 0, 0, false, runs, originalSize, manifest, tempDir, inputPath, bench); err != nil {
+		if err := runRepeated("tar + zstd", 0, 0, false, runs, cold, originalSize, manifest, tempDir, inputPath, bench); err != nil {
 			return err
 		}
 	}
@@ -979,11 +1049,12 @@ func main() {
 	binary := flag.String("plsr", "./plsr", "Path to Pulsar executable")
 	input := flag.String("input", "", "Comma-separated input directories to benchmark")
 	runs := flag.Int("runs", 3, "Number of benchmark repetitions")
+	cold := flag.Bool("cold", true, "Evict OS page cache before each run and extraction")
 	versionsFlag := flag.String("versions", "1,2", "Comma-separated Pulsar versions to benchmark (1, 2, all, or none)")
 	codecsFlag := flag.String("codecs", "deflate,zstd", "Comma-separated Pulsar codecs to benchmark (deflate, zstd, stored, all, or none)")
-	chunkSizesFlag := flag.String("chunk-sizes", "1024,4096,8192,0", "Comma-separated chunk sizes in KB for Pulsar V2 (0 = dynamic)")
-	workersFlag := flag.String("workers", "4,8,12", "Comma-separated worker counts to benchmark")
-	baselinesFlag := flag.String("baselines", "all", "Comma-separated baselines to include (all, none, or subset of: gozip,zip,7z-deflate,7z-lzma2,pigz,zstd)")
+	chunkSizesFlag := flag.String("chunk-sizes", "4096,8192,0", "Comma-separated chunk sizes in KB for Pulsar V2 (0 = dynamic)")
+	workersFlag := flag.String("workers", "0,6,12", "Comma-separated worker counts to benchmark")
+	baselinesFlag := flag.String("baselines", "7z-deflate,7z-lzma2,7z-zstd,squashfs,zstd,pigz", "Comma-separated baselines (all, none, or subset of: gozip,zip,7z-deflate,7z-lzma2,7z-zstd,squashfs,pigz,zstd)")
 	verify := flag.Bool("verify", true, "Verify extracted files SHA-256 byte-for-byte against input")
 	flag.Parse()
 
@@ -1006,7 +1077,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	baselines, err := parseSelectionSet(*baselinesFlag, []string{"gozip", "zip", "7z-deflate", "7z-lzma2", "7z-zstd", "pigz", "zstd", "tar-xz", "tar-lz4"})
+	baselines, err := parseSelectionSet(*baselinesFlag, []string{"gozip", "zip", "7z-deflate", "7z-lzma2", "7z-zstd", "squashfs", "pigz", "zstd"})
 	if err != nil {
 		panic(err)
 	}
@@ -1028,26 +1099,10 @@ func main() {
 		panic(fmt.Errorf("Pulsar binary not found: %w", err))
 	}
 
-	var neededTools []string
-	if baselines["zip"] {
-		neededTools = append(neededTools, "zip", "unzip")
-	}
-	if baselines["7z-deflate"] || baselines["7z-lzma2"] {
-		neededTools = append(neededTools, "7z")
-	}
-	if baselines["pigz"] || baselines["zstd"] {
-		neededTools = append(neededTools, "tar")
-	}
-	if baselines["pigz"] {
-		neededTools = append(neededTools, "pigz", "gzip")
-	}
-	if baselines["zstd"] {
-		neededTools = append(neededTools, "zstd")
-	}
-	available := requireTools(neededTools...)
+	available := requireTools("zip", "unzip", "7z", "7zz", "mksquashfs", "unsquashfs", "tar", "pigz", "gzip", "zstd")
 
 	for _, ds := range datasets {
-		if err := benchmarkDataset(binaryPath, ds, *runs, versions, codecs, chunkSizes, workerCounts, baselines, *verify, available); err != nil {
+		if err := benchmarkDataset(binaryPath, ds, *runs, *cold, versions, codecs, chunkSizes, workerCounts, baselines, *verify, available); err != nil {
 			panic(err)
 		}
 	}

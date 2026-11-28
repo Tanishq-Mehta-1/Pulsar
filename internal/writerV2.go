@@ -1,13 +1,33 @@
 package archive
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
+
+type readTask struct {
+	fileID      uint32
+	path        string
+	archivePath string
+	method      CompressionMethod
+}
+
+type readResult struct {
+	fileID      uint32
+	archivePath string
+	method      CompressionMethod
+	fileSize    int64
+	smallData   []byte
+	largeChunks [][]byte
+	err         error
+}
 
 type ArchiveWriterV2 struct {
 	OutputFile *os.File
@@ -223,124 +243,287 @@ func (writer *ArchiveWriterV2) generateChunks(
 	wg *sync.WaitGroup,
 	numWorkers int,
 ) {
-
 	defer wg.Done()
 
 	var res []FileEntryChunk
+	var nextChunkID uint32
 
-	for _, file := range files {
+	var stagingBuf []byte
+	var stagingUsed int
+	var stagingChunkID uint32
+	var stagingCodec uint8
+	var stagingMethod CompressionMethod
 
-		writer.NextFileID++
+	flushStaging := func() {
+		if stagingUsed == 0 {
+			return
+		}
+		jobs <- ChunkJob{
+			ChunkID: stagingChunkID,
+			Data:    stagingBuf[:stagingUsed],
+			Codec:   stagingCodec,
+			Method:  stagingMethod,
+		}
+		stagingBuf = nil
+		stagingUsed = 0
+	}
 
-		success := true
-		fileId := writer.NextFileID
-
-		if file.Path == "" {
-			errors <- fmt.Errorf("WRITERV2::empty file path for fileID %d", fileId)
-			continue
+	chunkSize := writer.ChunkSize
+	if chunkSize == 0 {
+		var totalSize int64
+		for _, f := range files {
+			if info, err := os.Stat(f.Path); err == nil {
+				totalSize += info.Size()
+			}
 		}
 
-		archivePath := file.ArchivePath
-		if archivePath == "" {
-			archivePath = filepath.Base(file.Path)
-		}
-		archivePath = filepath.ToSlash(archivePath)
-
-		if len(file.ArchivePath) > 255 {
-			errors <- fmt.Errorf("WRITERV2::archive filename too long")
-			continue
-		}
-
-		switch file.Method {
-		case None, BestCompression, BestSpeed, Default, HuffmanOnly:
-		default:
-			errors <- fmt.Errorf("WRITERV2::incorrect compression method: %d", file.Method)
-			continue
-		}
-
-		//open file
-		f, err := os.Open(file.Path)
+		var err error
+		err, chunkSize = calculateChunkSize(totalSize, numWorkers)
 		if err != nil {
-			errors <- err
-			continue
-		}
-
-		info, err := f.Stat()
-		if err != nil {
-			f.Close()
-			errors <- err
-			continue
-		}
-		fileSize := info.Size()
-
-		var chunkCount uint32 = 0
-		var i int64
-
-		chunkSize := writer.ChunkSize
-
-		if chunkSize == 0 {
-			err, chunkSize = calculateChunkSize(fileSize, numWorkers)
-			if err != nil {
-				f.Close()
-				errors <- fmt.Errorf("WRITERV2::%v", err)
-				continue
-			}
-		}
-
-		for i = 0; i < fileSize; i += int64(chunkSize) {
-
-			var bufSize int = int(min(int64(chunkSize), fileSize-i))
-			buffer := getChunkBuffer(bufSize)
-			if n, err := f.ReadAt(buffer, i); err != nil || n != bufSize {
-
-				putChunkBuffer(buffer)
-
-				success = false
-				f.Close()
-				if err != nil {
-					errors <- err
-					break
-				}
-
-				errors <- fmt.Errorf("WRITERV2::wrote %d bytes to chunk instead of %d", n, bufSize)
-				break
-			}
-
-			chunkJob := ChunkJob{
-				FileID:     uint32(fileId),
-				Filename:   archivePath,
-				ChunkIndex: chunkCount,
-				Data:       buffer,
-				Codec:      codec,
-				Method:     file.Method,
-			}
-			chunkCount++
-
-			jobs <- chunkJob
-		}
-
-		if success {
-			if err = f.Close(); err != nil {
-				errors <- err
-				continue
-			}
-
-			fChunk := FileEntryChunk{
-				FilenameLength: uint8(len(archivePath)),
-				Filename:       archivePath,
-				FileID:         uint32(fileId),
-				OriginalSize:   uint64(info.Size()),
-				ChunkCount:     chunkCount,
-				Type:           File,
-			}
-
-			res = append(res, fChunk)
+			errors <- fmt.Errorf("WRITERV2::%v", err)
+			close(jobs)
+			metadata <- nil
+			return
 		}
 	}
 
-	//when done, close jobs
-	close(jobs)
+	readerCount := min(numWorkers, 8)
+	if readerCount < 1 {
+		readerCount = 1
+	}
 
+	tasks := make(chan readTask, readerCount*4)
+	results := make(chan readResult, readerCount*4)
+
+	var readerWG sync.WaitGroup
+	for range readerCount {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for task := range tasks {
+				f, err := os.Open(task.path)
+				if err != nil {
+					results <- readResult{fileID: task.fileID, err: err}
+					continue
+				}
+
+				info, err := f.Stat()
+				if err != nil {
+					f.Close()
+					results <- readResult{fileID: task.fileID, err: err}
+					continue
+				}
+				fileSize := info.Size()
+
+				if fileSize == 0 {
+					_ = f.Close()
+					results <- readResult{
+						fileID:      task.fileID,
+						archivePath: task.archivePath,
+						method:      task.method,
+						fileSize:    0,
+					}
+					continue
+				}
+
+				// Small file (< chunkSize/2): read into pooled buffer for staging
+				if fileSize < int64(chunkSize)/2 {
+					fSize := int(fileSize)
+					buf := getChunkBuffer(fSize)
+					if _, err := io.ReadFull(f, buf[:fSize]); err != nil {
+						putChunkBuffer(buf)
+						f.Close()
+						results <- readResult{fileID: task.fileID, err: err}
+						continue
+					}
+					if err := f.Close(); err != nil {
+						putChunkBuffer(buf)
+						results <- readResult{fileID: task.fileID, err: err}
+						continue
+					}
+					results <- readResult{
+						fileID:      task.fileID,
+						archivePath: task.archivePath,
+						method:      task.method,
+						fileSize:    fileSize,
+						smallData:   buf[:fSize],
+					}
+					continue
+				}
+
+				// Large file (>= chunkSize/2): read directly into chunkSize buffers
+				numParts := int((fileSize + int64(chunkSize) - 1) / int64(chunkSize))
+				parts := make([][]byte, 0, numParts)
+				var readErr error
+				for offset := int64(0); offset < fileSize; offset += int64(chunkSize) {
+					bufSize := int(min(int64(chunkSize), fileSize-offset))
+					buffer := getChunkBuffer(bufSize)
+
+					n, err := f.ReadAt(buffer, offset)
+					if err != nil || n != bufSize {
+						putChunkBuffer(buffer)
+						if err != nil {
+							readErr = err
+						} else {
+							readErr = fmt.Errorf("WRITERV2::wrote %d bytes to chunk instead of %d", n, bufSize)
+						}
+						break
+					}
+					parts = append(parts, buffer)
+				}
+				closeErr := f.Close()
+
+				if readErr != nil || closeErr != nil {
+					for _, p := range parts {
+						putChunkBuffer(p)
+					}
+					if readErr != nil {
+						results <- readResult{fileID: task.fileID, err: readErr}
+					} else {
+						results <- readResult{fileID: task.fileID, err: closeErr}
+					}
+					continue
+				}
+
+				results <- readResult{
+					fileID:      task.fileID,
+					archivePath: task.archivePath,
+					method:      task.method,
+					fileSize:    fileSize,
+					largeChunks: parts,
+				}
+			}
+		}()
+	}
+
+	// Dispatch validated file read tasks concurrently
+	go func() {
+		defer close(tasks)
+		for _, file := range files {
+			writer.NextFileID++
+			fileID := writer.NextFileID
+
+			if file.Path == "" {
+				errors <- fmt.Errorf("WRITERV2::empty file path for fileID %d", fileID)
+				continue
+			}
+
+			archivePath := file.ArchivePath
+			if archivePath == "" {
+				archivePath = filepath.Base(file.Path)
+			}
+			archivePath = filepath.ToSlash(archivePath)
+
+			if len(archivePath) > 255 {
+				errors <- fmt.Errorf("WRITERV2::archive filename too long")
+				continue
+			}
+
+			switch file.Method {
+			case None, BestCompression, BestSpeed, Default, HuffmanOnly:
+			default:
+				errors <- fmt.Errorf("WRITERV2::incorrect compression method: %d", file.Method)
+				continue
+			}
+
+			tasks <- readTask{
+				fileID:      fileID,
+				path:        file.Path,
+				archivePath: archivePath,
+				method:      file.Method,
+			}
+		}
+	}()
+
+	go func() {
+		readerWG.Wait()
+		close(results)
+	}()
+
+	// Pack completed reads into shared staging chunks or emit dedicated large chunks
+	for item := range results {
+		if item.err != nil {
+			errors <- item.err
+			continue
+		}
+
+		if item.fileSize == 0 {
+			res = append(res, FileEntryChunk{
+				FilenameLength: uint8(len(item.archivePath)),
+				Filename:       item.archivePath,
+				FileID:         item.fileID,
+				OriginalSize:   0,
+				Type:           File,
+			})
+			continue
+		}
+
+		effectiveCodec := codec
+		if item.method == None {
+			effectiveCodec = CodecStored
+		}
+
+		var spans []FileChunkSpan
+
+		if item.smallData != nil {
+			fSize := len(item.smallData)
+
+			if stagingUsed > 0 && (stagingUsed+fSize > int(chunkSize) || stagingCodec != effectiveCodec || stagingMethod != item.method) {
+				flushStaging()
+			}
+
+			if stagingBuf == nil {
+				stagingBuf = getChunkBuffer(int(chunkSize))
+				stagingUsed = 0
+				stagingChunkID = nextChunkID
+				stagingCodec = effectiveCodec
+				stagingMethod = item.method
+				nextChunkID++
+			}
+
+			copy(stagingBuf[stagingUsed:stagingUsed+fSize], item.smallData)
+			putChunkBuffer(item.smallData)
+
+			spans = append(spans, FileChunkSpan{
+				ChunkID:       stagingChunkID,
+				OffsetInChunk: uint32(stagingUsed),
+				Length:        uint32(fSize),
+			})
+			stagingUsed += fSize
+		} else {
+			for _, buffer := range item.largeChunks {
+				chunkID := nextChunkID
+				nextChunkID++
+
+				spans = append(spans, FileChunkSpan{
+					ChunkID:       chunkID,
+					OffsetInChunk: 0,
+					Length:        uint32(len(buffer)),
+				})
+
+				jobs <- ChunkJob{
+					ChunkID:  chunkID,
+					Filename: item.archivePath,
+					Data:     buffer,
+					Codec:    effectiveCodec,
+					Method:   item.method,
+				}
+			}
+		}
+
+		res = append(res, FileEntryChunk{
+			FilenameLength: uint8(len(item.archivePath)),
+			Filename:       item.archivePath,
+			FileID:         item.fileID,
+			OriginalSize:   uint64(item.fileSize),
+			Type:           File,
+			SpanCount:      uint32(len(spans)),
+			Spans:          spans,
+		})
+	}
+
+	flushStaging()
+	close(jobs)
 	metadata <- res
 }
 
@@ -388,6 +571,10 @@ func (writer *ArchiveWriterV2) Close() error {
 			return fmt.Errorf("WRITERV2::wrote %d bytes instead of %d bytes. Error: %s", n, len(buffer), err)
 		}
 	}
+
+	slices.SortFunc(writer.Chunks, func(a, b ChunkEntry) int {
+		return cmp.Compare(a.ChunkID, b.ChunkID)
+	})
 
 	//write the ChunkEntries to file
 	for _, chunkEntry := range writer.Chunks {

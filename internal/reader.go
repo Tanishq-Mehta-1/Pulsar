@@ -1,7 +1,6 @@
 package archive
 
 import (
-	"cmp"
 	"compress/flate"
 	"errors"
 	"fmt"
@@ -9,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 )
 
 type ArchiveReader struct {
@@ -26,67 +24,25 @@ func (reader *ArchiveReader) validateChunks() (bool, error) {
 		return false, fmt.Errorf("READER::validating the wrong archive")
 	}
 
-	fileMap := make(map[uint32]int)
-	chunkCounter := make(map[uint32]uint32)
-	seenChunks := make(map[uint32]map[uint32]bool)
-	originalSize := make(map[uint32]uint64)
-
-	for id, file := range reader.FilesV2 {
-		if file.Type != File {
-			continue
+	for i, chunk := range reader.ChunksV2 {
+		if chunk.ChunkID != uint32(i) {
+			return false, fmt.Errorf("READER::chunk id not sequential: got %d, want %d", chunk.ChunkID, i)
 		}
-
-		fileMap[file.FileID] = id
-		chunkCounter[file.FileID] = 0
-		originalSize[file.FileID] = 0
 	}
 
-	for _, chunk := range reader.ChunksV2 {
-
-		fileId := chunk.FileID
-		fileIndex, ok := fileMap[fileId]
-		if !ok {
-			return false, fmt.Errorf("READER::chunk's FileID invalid")
-		}
-
-		if chunk.ChunkIndex >= reader.FilesV2[fileIndex].ChunkCount {
-			return false, fmt.Errorf("READER::invalid chunk index %d, Max chunk count of file: %d",
-				chunk.ChunkIndex,
-				reader.FilesV2[fileMap[fileId]].ChunkCount)
-		}
-
-		if seenChunks[fileId] == nil {
-			seenChunks[fileId] = make(map[uint32]bool)
-		}
-
-		if seenChunks[fileId][chunk.ChunkIndex] {
-			return false, fmt.Errorf(
-				"READER::duplicate chunk index %d for FileID %d",
-				chunk.ChunkIndex, fileId,
-			)
-		}
-
-		seenChunks[fileId][chunk.ChunkIndex] = true
-		chunkCounter[fileId]++
-		originalSize[fileId] += chunk.OriginalSize
-	}
-
-	for id, count := range chunkCounter {
-		file := reader.FilesV2[fileMap[id]]
-
-		if count != file.ChunkCount {
-			return false, fmt.Errorf(
-				"READER::mismatching chunk count for FileID: %d", id)
-		}
-
-		if originalSize[id] != file.OriginalSize {
-			return false, fmt.Errorf(
-				"READER::mismatching original size for FileID: %d", id)
-		}
-
-		if originalSize[id] == 0 && file.ChunkCount != 0 {
-			return false, fmt.Errorf(
-				"READER::empty file must not have chunks")
+	for _, file := range reader.FilesV2 {
+		switch file.Type {
+		case Directory:
+			if len(file.Spans) != 0 {
+				return false, fmt.Errorf("READER::invalid directory: span count %d > 0", len(file.Spans))
+			}
+		case File:
+			if file.OriginalSize == 0 && len(file.Spans) != 0 {
+				return false, fmt.Errorf("READER::empty file must have 0 spans, got %d", len(file.Spans))
+			}
+			if file.OriginalSize > 0 && len(file.Spans) == 0 {
+				return false, fmt.Errorf("READER::non-empty file %q has 0 spans", file.Filename)
+			}
 		}
 	}
 
@@ -328,7 +284,7 @@ func (reader *ArchiveReader) OpenArchive(
 			case Directory:
 				// Directory entries don't reference file data.
 				if fileEntry.OriginalSize != 0 ||
-					fileEntry.ChunkCount != 0 ||
+					// fileEntry.ChunkCount != 0 ||
 					fileEntry.FileID != 0 {
 					return fmt.Errorf("READER::invalid directory entry")
 				}
@@ -399,6 +355,27 @@ func (reader *ArchiveReader) OpenArchive(
 			reader.FilesV2 = nil
 			reader.ChunksV2 = nil
 			return fmt.Errorf("READER::read %d chunks instead of %d", chunksRead, archiveFooter.ChunkCount)
+		}
+
+		for _, fileEntry := range reader.FilesV2 {
+			totalChunks := uint32(len(reader.ChunksV2))
+
+			var sumLen uint64 = 0
+			for _, span := range fileEntry.Spans {
+				if span.ChunkID >= totalChunks {
+					return fmt.Errorf("READER::invalid ChunkID: %d, with total chunks: %d", span.ChunkID, totalChunks)
+				}
+
+				if uint64(span.OffsetInChunk)+uint64(span.Length) > reader.ChunksV2[span.ChunkID].OriginalSize {
+					return fmt.Errorf("READER::invalid chunk offset and length for span")
+				}
+
+				sumLen += uint64(span.Length)
+			}
+
+			if sumLen != fileEntry.OriginalSize {
+				return fmt.Errorf("READER::sum of span lengths : %d does not match FileEntry's length: %d", sumLen, fileEntry.OriginalSize)
+			}
 		}
 
 		if filesRead != int(archiveFooter.EntryCount) {
@@ -543,82 +520,78 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 
 		return StartDecompressionPool(jobs, reader, numWorkers)
 	case 2:
-
+		createdDirs := make(map[string]bool)
 		fileMap := make(map[uint32]*os.File)
 
 		success := false
 		defer func() {
 			if !success {
 				reader.Status = Failed
-
-				//remove all paths
 				for _, file := range fileMap {
-					if err := file.Close(); err != nil {
-						fmt.Printf("READER::Error while extracting::%v\n", err)
-					}
+					_ = file.Close()
 				}
 			}
 		}()
 
+		//create all directories and file destinations in advance
 		for _, entry := range reader.FilesV2 {
-
 			if !filepath.IsLocal(filepath.FromSlash(entry.Filename)) {
 				return fmt.Errorf("READER::invalid archive path: %s", entry.Filename)
 			}
-
 			targetPath := filepath.Join(outputDir, filepath.FromSlash(entry.Filename))
 
-			switch entry.Type {
-			case Directory:
-				if err := os.MkdirAll(targetPath, 0755); err != nil {
-					return err
-				}
-			case File:
-				if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-					return err
-				}
+			dirToCreate := targetPath
+			if entry.Type == File {
+				dirToCreate = filepath.Dir(targetPath)
+			}
 
+			if !createdDirs[dirToCreate] {
+				if err := os.MkdirAll(dirToCreate, 0755); err != nil {
+					return err
+				}
+				createdDirs[dirToCreate] = true
+			}
+
+			if entry.Type == File {
 				dst, err := os.Create(targetPath)
 				if err != nil {
 					return err
 				}
-
 				fileMap[entry.FileID] = dst
-			default:
-				return fmt.Errorf("READER::invalid FileType: %d\n", entry.Type)
 			}
 		}
 
-		//make chunk map, and then sort
-		chunkMap := make(map[uint32][]ChunkEntry)
-
-		for _, chunk := range reader.ChunksV2 {
-			chunkMap[chunk.FileID] = append(chunkMap[chunk.FileID], chunk)
-		}
-
+		//create a map of chunks and their respective spans
+		targetsByChunk := make([][]SpanWriteTarget, len(reader.ChunksV2))
 		for _, entry := range reader.FilesV2 {
-
-			if entry.ChunkCount == 0 {
+			if entry.Type != File || len(entry.Spans) == 0 {
 				continue
 			}
+			dstFile := fileMap[entry.FileID]
+			var dstOffset int64
 
-			slices.SortFunc(chunkMap[entry.FileID], func(a, b ChunkEntry) int {
-				return cmp.Compare(a.ChunkIndex, b.ChunkIndex)
+			for _, span := range entry.Spans {
+				targetsByChunk[span.ChunkID] = append(targetsByChunk[span.ChunkID], SpanWriteTarget{
+					DstFile:       dstFile,
+					DstOffset:     dstOffset,
+					OffsetInChunk: span.OffsetInChunk,
+					Length:        span.Length,
+				})
+
+				//offset in destination file
+				dstOffset += int64(span.Length)
+			}
+		}
+
+		jobs := make([]JobDecompressChunk, 0, len(reader.ChunksV2))
+		for i, chunk := range reader.ChunksV2 {
+			if len(targetsByChunk[i]) == 0 {
+				continue
+			}
+			jobs = append(jobs, JobDecompressChunk{
+				Chunk:   chunk,
+				Targets: targetsByChunk[i],
 			})
-		}
-
-		var jobs []JobDecompressChunk
-
-		for _, entry := range reader.FilesV2 {
-			if entry.ChunkCount == 0 {
-				continue
-			}
-
-			offset := 0
-			for _, chunk := range chunkMap[entry.FileID] {
-				jobs = append(jobs, JobDecompressChunk{Chunk: chunk, DstFile: fileMap[entry.FileID], Dstoffset: int64(offset)})
-				offset += int(chunk.OriginalSize)
-			}
 		}
 
 		if err := StartChunkDecompressionPool(jobs, reader, numWorkers, reader.OutputFile); err != nil {
@@ -632,6 +605,7 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 		}
 
 		success = true
+
 	default:
 		return fmt.Errorf("READER::invalid reader version: %d", reader.Version)
 	}

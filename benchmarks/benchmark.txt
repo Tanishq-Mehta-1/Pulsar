@@ -246,3 +246,22 @@ PulsarV2-zstd      6        8192      3253.97     9.39        9.46        61.05 
 PulsarV2-zstd      12       8192      3253.97     11.26       9.33        61.05     473.35      571.35       570.5        936.1        735.5         4401.6       
 tar + pigz         Auto     -         3246.94     29.47       20.81       60.92     180.87      256.16       13.7         17.9         275.9         2295.2       
 tar + zstd         Auto     -         3186.66     10.59       10.26       59.79     503.12      519.60       81.5         153.4        661.6         2585.4 
+
+//beat zstd on linux-src - optimising successful
+[deo3d2y@DEOs Pulsar]$  go build -o ./plsr ./cmd && mkdir -p "$HOME/benchmark-tmp" && TMPDIR="$HOME/benchmark-tmp" go run benchmarks/bench.go   -plsr ./plsr   -input datasets/linux-src/   -versions 2   -codecs 
+zstd   -chunk-sizes 4096,8192   -workers 0,6,12   -baselines zstd,pigz   -runs 3
+
+Dataset: /home/deo3d2y/Desktop/Dev/Pulsar/datasets/linux-src
+Original size: 1408.10 MB
+Runs: 3
+V2 Chunk sizes (KB): [4096 8192]
+
+Format             Workers  Chunk KB  Archive MB  Compress s  Extract s   Ratio %   Comp MB/s   Extract MB/s Mean RAM MB  Max RAM MB   Mean Disk MB/s Max Disk MB/s
+PulsarV2-zstd      Auto     4096      219.26      8.35        2.81        15.57     168.64      501.30       139.0        295.7        275.0         5033.0       
+PulsarV2-zstd      6        4096      219.26      6.59        3.00        15.57     213.81      469.85       120.3        313.7        288.8         3367.9       
+PulsarV2-zstd      12       4096      219.26      6.66        2.69        15.57     211.53      523.54       134.2        337.2        297.7         4885.0       
+PulsarV2-zstd      Auto     8192      216.70      6.64        2.70        15.39     212.06      521.04       161.7        390.3        294.5         4485.7       
+PulsarV2-zstd      6        8192      216.70      6.66        2.68        15.39     211.53      525.15       147.8        390.3        295.3         3695.9       
+PulsarV2-zstd      12       8192      216.70      6.70        2.81        15.39     210.05      501.61       167.5        401.7        292.9         6223.7       
+tar + pigz         Auto     -         238.21      9.92        3.46        16.92     141.94      406.73       13.7         36.1         200.3         1219.6       
+tar + zstd         Auto     -         213.42      8.01        2.96        15.16     175.88      476.43       75.6         103.2        242.6         1407.0

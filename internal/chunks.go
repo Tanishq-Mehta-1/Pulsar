@@ -6,11 +6,18 @@ import (
 	"fmt"
 )
 
-const ChunkEntryLength int = 38
+const FileChunkSpanLength int = 12
+const ChunkEntryLength int = 34
+const FileEntryChunkLength int = 18
+
+type FileChunkSpan struct {
+	ChunkID       uint32
+	OffsetInChunk uint32
+	Length        uint32
+}
 
 type ChunkEntry struct {
-	FileID            uint32            //4 bytes
-	ChunkIndex        uint32            //4 bytes
+	ChunkID           uint32            //4 bytes
 	DataOffset        uint64            //8 bytes
 	OriginalSize      uint64            //8 bytes
 	CompressedSize    uint64            //8 bytes
@@ -19,16 +26,36 @@ type ChunkEntry struct {
 	Checksum          uint32            //4 bytes
 }
 
-const FileEntryChunkLength int = 18
-
 type FileEntryChunk struct {
-	FilenameLength uint8     //1 byte
-	Filename       string    //variable
-	FileID         uint32    //4 bytes
-	OriginalSize   uint64    //8 bytes
-	ChunkCount     uint32    //4 bytes
-	Type           EntryType //1 byte
+	FilenameLength uint8           //1 byte
+	Filename       string          //variable
+	FileID         uint32          //4 bytes
+	OriginalSize   uint64          //8 bytes
+	Type           EntryType       //1 byte
+	SpanCount      uint32          //4 bytes
+	Spans          []FileChunkSpan //variable
+}
 
+func (fc *FileChunkSpan) toBytes() []byte {
+
+	buffer := make([]byte, 12)
+	binary.BigEndian.PutUint32(buffer[0:4], fc.ChunkID)
+	binary.BigEndian.PutUint32(buffer[4:8], fc.OffsetInChunk)
+	binary.BigEndian.PutUint32(buffer[8:12], fc.Length)
+
+	return buffer
+}
+
+func fromBytes(data []byte) *FileChunkSpan {
+	chunkId := binary.BigEndian.Uint32(data[0:4])
+	offset := binary.BigEndian.Uint32(data[4:8])
+	length := binary.BigEndian.Uint32(data[8:12])
+
+	return &FileChunkSpan{
+		ChunkID:       chunkId,
+		OffsetInChunk: offset,
+		Length:        length,
+	}
 }
 
 func SerializeFileEntryChunk(entry *FileEntryChunk) ([]byte, error) {
@@ -37,32 +64,39 @@ func SerializeFileEntryChunk(entry *FileEntryChunk) ([]byte, error) {
 		return nil, errors.New("CHUNK::empty FileEntryChunk")
 	}
 
+	//validate fileName
 	filenameLen := len(entry.Filename)
 	// fmt.Printf("CHUNK details: length %d (type=%d, fileID=%d, name=%q)\n", filenameLen, entry.Type, entry.FileID, entry.Filename)
-
 	if filenameLen == 0 || filenameLen > 255 {
 		return nil, fmt.Errorf("CHUNK::invalid filename length %d (type=%d, fileID=%d, name=%q)", filenameLen, entry.Type, entry.FileID, entry.Filename)
 	}
-
-	//prechecks
 	if len(entry.Filename) != int(entry.FilenameLength) {
 		return nil, errors.New("CHUNK::filename length does not match")
 	}
 
+	//validate fileType
 	switch entry.Type {
 	case File, Directory:
 	default:
 		return nil, fmt.Errorf("CHUNK::invalid fileEntry type")
 	}
 
-	buffer := make([]byte, FileEntryChunkLength+filenameLen)
+	spanCount := uint32(len(entry.Spans))
+
+	spanBytes := len(entry.Spans) * FileChunkSpanLength
+
+	buffer := make([]byte, FileEntryChunkLength+filenameLen+spanBytes)
 
 	copy(buffer[0:1], []byte{(byte(entry.FilenameLength))})
 	copy(buffer[1:1+filenameLen], entry.Filename)
 	binary.BigEndian.PutUint32(buffer[1+filenameLen:5+filenameLen], entry.FileID)
 	binary.BigEndian.PutUint64(buffer[5+filenameLen:13+filenameLen], entry.OriginalSize)
-	binary.BigEndian.PutUint32(buffer[13+filenameLen:17+filenameLen], entry.ChunkCount)
-	copy(buffer[17+filenameLen:18+filenameLen], []byte{(byte(entry.Type))})
+	copy(buffer[13+filenameLen:14+filenameLen], []byte{(byte(entry.Type))})
+	binary.BigEndian.PutUint32(buffer[14+filenameLen:18+filenameLen], spanCount)
+
+	for i, fcSpan := range entry.Spans {
+		copy(buffer[18+filenameLen+FileChunkSpanLength*i:18+filenameLen+FileChunkSpanLength*(i+1)], fcSpan.toBytes())
+	}
 
 	return buffer, nil
 }
@@ -79,16 +113,22 @@ func DeserializeFileEntryChunk(data []byte) (*FileEntryChunk, int, error) {
 		return nil, 0, errors.New("CHUNK::file entry too small")
 	}
 
-	//validate size
-	if len(data) < int(filenameLen)+FileEntryChunkLength {
-		return nil, 0, errors.New("CHUNK::file entry doesn't match size")
-	}
-
 	filename := string(data[1 : 1+filenameLen])
 	fileID := binary.BigEndian.Uint32(data[1+filenameLen : 5+filenameLen])
 	originalSize := binary.BigEndian.Uint64(data[5+filenameLen : 13+filenameLen])
-	chunkCount := binary.BigEndian.Uint32(data[13+filenameLen : FileEntryChunkLength+filenameLen])
-	fileType := EntryType(data[17+filenameLen : 18+filenameLen][0])
+	fileType := EntryType(data[13+filenameLen : 14+filenameLen][0])
+	spanCount := binary.BigEndian.Uint32(data[14+filenameLen : 18+filenameLen])
+
+	totalBytes := FileEntryChunkLength + filenameLen + int(spanCount)*FileChunkSpanLength
+	if len(data) < totalBytes {
+		return nil, 0, fmt.Errorf("CHUNK::size :%d, doesn't match the needed: %d", len(data), totalBytes)
+	}
+
+	var spans []FileChunkSpan
+
+	for i := 18 + filenameLen; i < totalBytes; i += FileChunkSpanLength {
+		spans = append(spans, *fromBytes(data[i : i+FileChunkSpanLength]))
+	}
 
 	switch fileType {
 	case Directory, File:
@@ -101,9 +141,10 @@ func DeserializeFileEntryChunk(data []byte) (*FileEntryChunk, int, error) {
 		Filename:       filename,
 		FileID:         fileID,
 		OriginalSize:   originalSize,
-		ChunkCount:     chunkCount,
+		SpanCount:      spanCount,
+		Spans:          spans,
 		Type:           fileType,
-	}, FileEntryChunkLength + int(filenameLen), nil
+	}, totalBytes, nil
 }
 
 func SerializeChunkEntry(entry *ChunkEntry) ([]byte, error) {
@@ -114,14 +155,13 @@ func SerializeChunkEntry(entry *ChunkEntry) ([]byte, error) {
 
 	buffer := make([]byte, ChunkEntryLength)
 
-	binary.BigEndian.PutUint32(buffer[0:4], entry.FileID)
-	binary.BigEndian.PutUint32(buffer[4:8], entry.ChunkIndex)
-	binary.BigEndian.PutUint64(buffer[8:16], entry.DataOffset)
-	binary.BigEndian.PutUint64(buffer[16:24], entry.OriginalSize)
-	binary.BigEndian.PutUint64(buffer[24:32], entry.CompressedSize)
-	copy(buffer[32:33], []byte{(byte(entry.CompressionMethod))})
-	copy(buffer[33:34], []byte{(byte(entry.Codec))})
-	binary.BigEndian.PutUint32(buffer[34:38], entry.Checksum)
+	binary.BigEndian.PutUint32(buffer[0:4], entry.ChunkID)
+	binary.BigEndian.PutUint64(buffer[4:12], entry.DataOffset)
+	binary.BigEndian.PutUint64(buffer[12:20], entry.OriginalSize)
+	binary.BigEndian.PutUint64(buffer[20:28], entry.CompressedSize)
+	copy(buffer[28:29], []byte{(byte(entry.CompressionMethod))})
+	copy(buffer[29:30], []byte{(byte(entry.Codec))})
+	binary.BigEndian.PutUint32(buffer[30:34], entry.Checksum)
 
 	return buffer, nil
 }
@@ -131,14 +171,13 @@ func DeserializeChunkEntry(data []byte) (*ChunkEntry, int, error) {
 		return nil, 0, fmt.Errorf("CHUNK::mismatching size. Given data: %d, ChunkEntry: %d", len(data), ChunkEntryLength)
 	}
 
-	fileID := binary.BigEndian.Uint32(data[0:4])
-	chunkIndex := binary.BigEndian.Uint32(data[4:8])
-	dataOffset := binary.BigEndian.Uint64(data[8:16])
-	originalSize := binary.BigEndian.Uint64(data[16:24])
-	compressedSize := binary.BigEndian.Uint64(data[24:32])
-	compressionMethod := CompressionMethod(data[32:33][0])
-	codec := uint8(data[33:34][0])
-	checksum := binary.BigEndian.Uint32(data[34:ChunkEntryLength])
+	chunkID := binary.BigEndian.Uint32(data[0:4])
+	dataOffset := binary.BigEndian.Uint64(data[4:12])
+	originalSize := binary.BigEndian.Uint64(data[12:20])
+	compressedSize := binary.BigEndian.Uint64(data[20:28])
+	compressionMethod := CompressionMethod(data[28:29][0])
+	codec := uint8(data[29:30][0])
+	checksum := binary.BigEndian.Uint32(data[30:ChunkEntryLength])
 
 	//validate compressionMethod
 	switch compressionMethod {
@@ -153,8 +192,7 @@ func DeserializeChunkEntry(data []byte) (*ChunkEntry, int, error) {
 	}
 
 	return &ChunkEntry{
-		FileID:            fileID,
-		ChunkIndex:        chunkIndex,
+		ChunkID:           chunkID,
 		DataOffset:        dataOffset,
 		OriginalSize:      originalSize,
 		CompressedSize:    compressedSize,

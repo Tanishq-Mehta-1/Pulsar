@@ -391,8 +391,7 @@ func WriteArchiveV2(
 		}
 
 		chunkEntry := ChunkEntry{
-			FileID:            res.FileID,
-			ChunkIndex:        res.ChunkIndex,
+			ChunkID:           res.ChunkID,
 			DataOffset:        uint64(dataOffset),
 			OriginalSize:      res.OriginalSize,
 			CompressedSize:    res.CompressedSize,
