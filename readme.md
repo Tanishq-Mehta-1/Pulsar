@@ -7,26 +7,26 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Version" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Format-V1%20%7C%20V2%20Chunked-blueviolet?style=flat-square" alt="Archive Format" />
+  <img src="https://img.shields.io/badge/Format-V1%20%7C%20V2%20Multi--File%20Chunked-blueviolet?style=flat-square" alt="Archive Format" />
 </p>
 
 ---
 
-**Pulsar** (`plsr`) is a command-line archiving utility built around a custom binary archive format. It supports both **file-level (V1)** and **chunk-based (V2)** parallel compression and extraction, adaptive per-file dynamic chunking, power-of-2 buffer pooling, nested and empty directories, and CRC32 integrity verification.
+**Pulsar** (`plsr`) is a command-line archiving utility built around a custom binary archive format. It supports both **file-level (V1)** and **multi-file chunked (V2)** parallel compression and extraction, packing small files into shared chunks while splitting large files across chunks for high cold-disk throughput, low metadata overhead, and $O(1)$ random-access extraction.
 
 ## Features
 
 - **Dual-Version Binary Format**
   - **V1 (File-Level):** Parallel per-file compression and extraction with a central directory.
-  - **V2 (Chunk-Based):** Parallel chunk-level compression and extraction with a file table and chunk index, enabling multi-core scaling even on single large files and indexed random access.
-- **Adaptive & Fixed Chunking:** Supports fixed chunk sizes (default `4096 KB` / `4 MB`) or adaptive per-file dynamic chunking (`--chunk-size 0`) that scales between `64 KB` and `4096 KB` based on file size and worker count.
-- **Low-Overhead Memory Pooling:** Power-of-2 `sync.Pool` buffer buckets (`64 KB`–`4 MB`) minimize GC pressure and peak heap allocations during chunked I/O.
-- **Automatic CPU Scaling:** Defaults `--workers 0` to the number of logical CPUs available on the system.
-- **DEFLATE Compression:** Configurable compression levels with automatic fallback/storage handling.
+  - **V2 (Multi-File Chunked — Default):** Packs small files (`< chunkSize / 2`) into shared chunks to eliminate per-file compression and header overhead, while splitting large files across chunks for multi-core scaling and indexed random access.
+- **Parallel Cold-Disk I/O Pipeline:** Concurrent directory/file scanning with a bounded worker pool (`ReadAt` for large files and parallel small-file staging) saturates NVMe queue depth on cold-cache workloads.
+- **Adaptive & Fixed Chunking:** Supports fixed chunk sizes (`4096 KB` default, `8192 KB`, etc.) or dynamic chunk sizing (`--chunk-size 0`) that scales automatically based on total archive size and worker count.
+- **Multiple Codecs & Presets:** Supports **Zstandard (`zstd`)**, **DEFLATE (`deflate`)**, and uncompressed **Stored (`stored`)** modes with `fast`, `balanced`, and `max` compression presets.
+- **Low-Overhead Memory Pooling:** Power-of-2 `sync.Pool` buffer buckets minimize GC pressure and peak heap allocations during chunked I/O.
+- **Codec-Aware Auto Concurrency:** Defaults `--workers 0` to auto-tuned worker counts per codec and phase.
 - **Full Directory Support:** Preserves nested directory hierarchies and empty directories.
-- **Integrity Verification:** Per-file (V1) and per-chunk (V2) CRC32 checksums verified during extraction.
+- **Integrity Verification:** Per-file (V1) and per-chunk (V2) CRC32 (IEEE) checksums verified during extraction.
 - **Archive Inspection:** Built-in `list` and `info` commands to inspect archive contents and metadata without extracting payloads.
-- **Benchmarking Harness:** Included benchmark suite comparing Pulsar against `zip`, `7z`, `tar + pigz`, and `tar + zstd`.
 
 ---
 
@@ -55,9 +55,9 @@ sudo install plsr /usr/local/bin/plsr
 | Command | Description |
 | :--- | :--- |
 | `plsr create <archive> <inputs...> [flags]` | Create a new `.plsr` archive from files and/or directories |
-| `plsr extract <archive> [flags]` | Extract an archive (auto-detects V1/V2) |
-| `plsr list <archive>` | List all files and directories in an archive |
-| `plsr info <archive>` | Display archive metadata (version, entries, sizes, ratios) |
+| `plsr extract <archive> [flags]` | Extract an archive (auto-detects V1/V2 and per-chunk codecs) |
+| `plsr list <archive>` | List all files and directories in an archive as a tree |
+| `plsr info <archive>` | Display archive metadata (version, sizes, ratio, entry/chunk counts, presets) |
 | `plsr help [command]` | Show general or command-specific help |
 
 ### Flags
@@ -65,27 +65,35 @@ sudo install plsr /usr/local/bin/plsr
 | Flag | Commands | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `-o <dir>` | `create`, `extract` | Current dir | Output directory for the archive or extracted files |
-| `-v <1\|2>` | `create` | `1` | Archive format version (`1` = file-level, `2` = chunk-based) |
-| `--workers <n>` | `create`, `extract` | `0` (Logical CPUs) | Number of concurrent worker goroutines |
-| `--chunk-size <KB>` | `create` (V2) | `4096` (`4 MB`) | Chunk size in KB (`0` enables adaptive per-file chunking) |
+| `-v <1\|2>` | `create` | `2` | Archive format version (`1` = file-level, `2` = multi-file chunked) |
+| `--workers <n>` | `create`, `extract` | `0` (Auto) | Number of concurrent worker goroutines (`0` = auto-tuned) |
+| `--chunk-size <KB>` | `create` (V2) | `4096` (`4 MB`) | Target chunk size in KB (`0` enables dynamic chunk sizing) |
+| `--codec <name>` | `create` | `zstd` | Compression codec: `zstd`, `deflate`, or `stored` |
+| `--preset <level>` | `create` | `balanced` | Compression level for `zstd`/`deflate`: `fast`, `balanced`, or `max` |
 
 ### Examples
 
 ```bash
-# Create a V1 archive using all logical CPUs
-plsr create backup ./project
+# Create a V2 Zstd archive with default 4 MB chunks and auto-tuned workers
+plsr create backup.plsr ./project
 
-# Create a V2 chunk-based archive with adaptive per-file chunking
-plsr create backup ./project -v 2 --chunk-size 0 --workers 8
+# Create a V2 Zstd archive with 8 MB chunks for maximum multi-file throughput
+plsr create backup.plsr ./project --codec zstd --chunk-size 8192
 
-# Create a V2 archive with a fixed 256 KB chunk size
-plsr create backup ./project -v 2 --chunk-size 256 --workers 8
+# Create a V2 DEFLATE archive
+plsr create backup.plsr ./project --codec deflate --chunk-size 4096 --preset balanced
+
+# Create a V2 archive with dynamic chunk sizing
+plsr create backup.plsr ./project --chunk-size 0
+
+# Create a V1 file-level archive
+plsr create backup.plsr ./project -v 1 --codec zstd --preset fast
 
 # Archive multiple inputs into a specific output directory
-plsr create backup ./project ./notes.txt -o ./archives --workers 8
+plsr create backup.plsr ./project ./notes.txt -o ./archives --preset max
 
-# Extract an archive (auto-detects V1/V2)
-plsr extract backup.plsr -o ./output --workers 8
+# Extract an archive (auto-detects V1/V2 and codecs)
+plsr extract backup.plsr -o ./output
 
 # List archive contents
 plsr list backup.plsr
@@ -98,98 +106,74 @@ plsr info backup.plsr
 
 ## Benchmarks
 
-Tested on a **5.33 GB** (`5,330.19 MB`) mixed dataset over **3-run medians** with full SHA-256 extraction verification enabled (`benchmarks/bench.go`).
+Evaluated via `benchmarks/bench.go` over **5-run medians** with **cold OS page caches** (`drop_caches` / `POSIX_FADV_DONTNEED` before every compression and extraction pass) and **SHA-256 verification** across four standard workloads:
 
-### Performance & Resource Summary
+* **`linux-src` (`1.41 GB`, 86,618 files):** Linux kernel source tree (high-inode small-file workload).
+* **`enwik9` (`953.67 MB`, 1 file):** Standard Large Text Compression Benchmark XML corpus (monolithic file splitting).
+* **`silesia_10x` (`2.22 GB`, 132 files):** 10× Silesia Corpus (mixed binaries, databases, text, and medical imagery).
+* **`coco-val2017` (`776.96 MB`, 5,000 files):** COCO validation JPEGs (pre-compressed high-entropy media).
 
-| Archiver | Workers | Chunk | Archive Size | Ratio | Comp MB/s | Extract MB/s | Max RAM | Max Disk |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`PulsarV2-zstd`** | Auto (6) | 8 MB | 3,253.97 MB | 61.05% | **522.12** | **565.73** | 767.2 MB | **6,104.0 MB/s** |
-| **`PulsarV2-zstd`** | Auto (6) | 4 MB | 3,296.44 MB | 61.84% | 484.15 | 497.46 | 598.5 MB | 3,968.9 MB/s |
-| **`PulsarV2-deflate`** | Auto (12) | 4 MB | 3,354.78 MB | 62.94% | 359.88 | 417.68 | 486.4 MB | 3,606.9 MB/s |
-| `tar + zstd (-T0 -3)` | Auto | Stream | **3,186.66 MB** | **59.79%** | 492.24 | 510.17 | 153.6 MB | 2,634.6 MB/s |
-| `tar + pigz (-6)` | Auto | Stream | 3,246.94 MB | 60.92% | 180.01 | 249.17 | **18.1 MB** | 2,229.7 MB/s |
+### Overall Throughput Across All 17 Configurations
 
-### Throughput Comparison (MB/s)
+<p align="center">
+  <img src="benchmarks/docs/throughput_comparison.png" alt="Cold-Cache Compression and Extraction Throughput Across All 17 Configurations" width="100%" />
+</p>
 
-```text
-Compression (Higher is Better)
-PulsarV2-zstd (Auto, 8MB)   ████████████████████████████████████████▌ 522.12
-tar + zstd (-T0 -3)         ██████████████████████████████████████▏   492.24
-PulsarV2-deflate (Auto, 4MB)████████████████████████████              359.88
-tar + pigz (-6)             ██████████████                            180.01
+### Head-to-Head Summary (5-Run Cold-Cache Medians)
 
-Extraction (Higher is Better)
-PulsarV2-zstd (Auto, 8MB)   ████████████████████████████████████████▌ 565.73
-tar + zstd (-T0 -3)         ████████████████████████████████████▌     510.17
-PulsarV2-deflate (Auto, 4MB)█████████████████████████████▍            417.68
-tar + pigz (-6)             █████████████████▌                        249.17
-```
+| Dataset | Archiver | Config | Ratio | Comp MB/s | Extract MB/s | Max RAM |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **`linux-src`** *(86,618 files)* | **`PulsarV2-zstd`** | Auto, 8 MB | 15.43% | **299.83** | **800.93** | 756.1 MB |
+| | **`PulsarV2-deflate`** | Auto, 4 MB | 17.50% | **342.12** | 595.32 | 613.9 MB |
+| | `SquashFS-zstd` | Auto, 1 MB | 15.53% | 254.31 | 795.27 | 777.8 MB |
+| | `tar + zstd` | `-T0 -3` | **15.16%** | 85.44 | 765.07 | **94.1 MB** |
+| | `tar + pigz` | `-6` | 16.92% | 87.37 | 518.54 | 36.6 MB |
+| **`enwik9`** *(1 XML file)* | **`PulsarV2-zstd`** | Auto, 4 MB | 31.76% | 501.82 | **1,634.39** | 1,037.2 MB |
+| | `SquashFS-zstd` | Auto, 1 MB | 31.80% | **758.68** | 1,397.64 | 274.4 MB |
+| | `tar + zstd` | `-T0 -3` | **31.21%** | 643.25 | 902.90 | **120.9 MB** |
+| **`silesia_10x`** *(132 files)* | **`PulsarV2-zstd`** | Auto, 4 MB | 32.00% | **708.35** | **733.52** | 849.3 MB |
+| | `tar + zstd` | `-T0 -3` | **31.25%** | 598.43 | 588.48 | **137.5 MB** |
+| | `tar + pigz` | `-6` | 32.20% | 218.36 | 336.03 | **17.9 MB** |
+| **`coco-val2017`** *(5,000 JPEGs)* | **`PulsarV2-zstd`** | Auto, 8 MB | 99.09% | **480.96** | **855.31** | 432.5 MB |
+| | **`PulsarV2-stored`** | Auto, 4 MB | 100.04% | **493.53** | 792.79 | 134.0 MB |
+| | `SquashFS-zstd` | Auto, 1 MB | 99.23% | 465.22 | 646.03 | 500.5 MB |
+| | `tar + zstd` | `-T0 -3` | **98.94%** | 168.82 | 621.12 | **99.6 MB** |
 
-Tested across three distinct workloads over **3-run medians** with full SHA-256 extraction verification enabled (`benchmarks/bench.go`):
+*(Note: `SquashFS-zstd` is omitted from the `silesia_10x` table because `mksquashfs` performs cross-file block deduplication across the 10 identical copies by default. Full raw logs across all 17 configurations—including `7z LZMA2`, `7z Deflate`, `tar + xz`, `Info-ZIP`, `Go archive/zip`, `tar`, and `zip -0`—are available in [`benchmark_results.txt`](benchmark_results.txt).)*
 
-* **`silesia_10x` (2,223.32 MB):** 10× Silesia Corpus — mixed text, databases, compiled binaries, and XML.
-* **`testdata5GB` (5,330.19 MB):** Large binary & media files (PSDs and high-resolution images).
-* **`linux-src` (1,408.10 MB):** Linux kernel source tree (~85,000 small source and header files).
+### Speed vs. Compression Ratio Tradeoff by Workload
 
-### Performance & Resource Summary
+| Small-File Source Tree (`linux-src`) | Monolithic XML (`enwik9`) |
+| :---: | :---: |
+| <img src="benchmarks/docs/tradeoff_linux_src.png" alt="linux-src Speed vs Ratio Tradeoff" width="100%" /> | <img src="benchmarks/docs/tradeoff_enwik9.png" alt="enwik9 Speed vs Ratio Tradeoff" width="100%" /> |
 
-| Dataset | Archiver | Config | Archive Size | Ratio | Comp Speed | Extract Speed | Max RAM |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`silesia_10x`** *(2.22 GB)* | **`PulsarV2-zstd`** | Auto (6w), 8 MB | 709.29 MB | 31.90% | **741.70 MB/s** | **637.04 MB/s** | 374.9 MB |
-| | `PulsarV2-zstd` | Auto (6w), 4 MB | 711.44 MB | 32.00% | 686.92 MB/s | 629.50 MB/s | 239.4 MB |
-| | `tar + zstd` | `-T0 -3` | **694.78 MB** | **31.25%** | 711.34 MB/s | 595.41 MB/s | **137.9 MB** |
-| **`testdata5GB`** *(5.33 GB)* | **`PulsarV2-zstd`** | Auto (6w), 8 MB | 3,253.97 MB | 61.05% | **482.93 MB/s** | **560.47 MB/s** | 678.9 MB |
-| | `PulsarV2-zstd` | Auto (6w), 4 MB | 3,296.44 MB | 61.84% | 472.60 MB/s | 568.80 MB/s | 538.1 MB |
-| | `tar + zstd` | `-T0 -3` | **3,186.66 MB** | **59.79%** | 465.76 MB/s | 506.46 MB/s | **153.4 MB** |
-| **`linux-src`** *(1.41 GB)* | **`PulsarV2-zstd`** | 6w, 4 MB | 281.09 MB | 19.96% | **193.81 MB/s** | 398.40 MB/s | 361.6 MB |
-| | `PulsarV2-zstd` | Auto (6w), 8 MB | 280.36 MB | 19.91% | 158.16 MB/s | 344.24 MB/s | 447.1 MB |
-| | `tar + zstd` | `-T0 -3` | **213.42 MB** | **15.16%** | 173.88 MB/s | **474.81 MB/s** | **103.0 MB** |
-
-### Throughput Comparison (MB/s)
-
-```text
-silesia_10x (2.22 GB Mixed Corpus)
-PulsarV2-zstd (Auto, 8MB)   Comp ███████████████████████████████████████▌ 741.70
-tar + zstd (-T0 -3)         Comp ██████████████████████████████████████   711.34
-PulsarV2-zstd (Auto, 8MB)   Extr ██████████████████████████████████       637.04
-tar + zstd (-T0 -3)         Extr ███████████████████████████████▊         595.41
-
-testdata5GB (5.33 GB Binary & Media)
-PulsarV2-zstd (Auto, 8MB)   Comp █████████████████████████▊               482.93
-tar + zstd (-T0 -3)         Comp ████████████████████████▉                465.76
-PulsarV2-zstd (Auto, 8MB)   Extr ██████████████████████████████           560.47
-tar + zstd (-T0 -3)         Extr ███████████████████████████              506.46
-
-linux-src (1.41 GB / ~85k Small Files)
-PulsarV2-zstd (6w, 4MB)     Comp ██████████▎                              193.81
-tar + zstd (-T0 -3)         Comp █████████▎                               173.88
-PulsarV2-zstd (6w, 4MB)     Extr █████████████████████▎                   398.40
-tar + zstd (-T0 -3)         Extr █████████████████████████▍               474.81
-```
+| Mixed Corpus (`silesia_10x`) | Pre-Compressed Media (`coco-val2017`) |
+| :---: | :---: |
+| <img src="benchmarks/docs/tradeoff_silesia_10x.png" alt="silesia_10x Speed vs Ratio Tradeoff" width="100%" /> | <img src="benchmarks/docs/tradeoff_coco_val2017.png" alt="coco-val2017 Speed vs Ratio Tradeoff" width="100%" /> |
 
 ### Key Takeaways
 
-* **Beats `tar + zstd` at multi-GB scale:** On the 5.33 GB dataset, `PulsarV2-zstd` reaches **532.41 MB/s** compression and **590.23 MB/s** extraction, outperforming `tar + zstd` (`506.87 MB/s` comp, `521.16 MB/s` ext) while maintaining indexed random-access chunks.
-* **2.2x–2.9x faster than `tar + pigz`:** Both Zstd and DEFLATE modes substantially outperform `tar + pigz` across compression and parallel extraction while matching archive size within `0.13%` (`8192 KB` Zstd).
-* **Codec-aware scaling:** Zstd peaks at **4–6 workers** (physical core saturation without L3 cache contention), while DEFLATE scales linearly up to **12 workers**.
-* **Out-of-the-box `Auto` + `8 MB` chunks wins across medium and large workloads:** `PulsarV2-zstd` (`Auto`, `8192 KB`) outperforms `tar + zstd` in both compression and extraction on `silesia_10x` (**741.70 vs. 711.34 MB/s** comp, **637.04 vs. 595.41 MB/s** extract) and `testdata5GB` (**482.93 vs. 465.76 MB/s** comp, **560.47 vs. 506.46 MB/s** extract), landing within **0.65%–1.26%** of `tar + zstd`'s compression ratio while preserving $O(1)$ random-access file extraction.
-* **Physical-core concurrency prevents cache thrashing:** Sizing Zstd workers to physical cores (`Auto` = `6` workers) keeps per-worker match tables hot in L2/L3 cache, avoiding the throughput drop and ~250 MB RAM overhead seen when saturating all 12 SMT threads.
-* **Small-file workloads (`linux-src`) highlight the next optimization target:** Archiving ~85,000 tiny source files (`~16 KB` avg) without cross-file solid packing creates isolated per-file Zstd frames and directory metadata overhead (`19.91%` vs. `15.16%` ratio). Coalescing small files into shared `8 MB` chunks and deduplicating directory creation during extraction will close that gap while keeping $O(1)$ random access intact.
+* **Multi-file cold-disk dominance:** Parallel file reads and multi-file chunk packing eliminate the per-file `open()`/`read()` bottleneck that stalls serial-walking archivers (`tar`, `zip`, `7z`). On `linux-src` (86,618 files), `PulsarV2-zstd` (8 MB) compresses **3.5× faster** than `tar + zstd` (**299.83 vs. 85.44 MB/s**) and **18% faster** than C-based `SquashFS-zstd` (**254.31 MB/s**) while achieving a smaller archive (**15.43% vs. 15.53%**) and lower peak RAM (**756.1 MB vs. 777.8 MB**).
+* **Deflate architecture advantage:** Using the same underlying DEFLATE algorithm, `PulsarV2-deflate` (4 MB) hits **342.12 MB/s** compression on `linux-src`—**3.9× faster** than `tar + pigz` (**87.37 MB/s**) and **4.4× faster** than multi-threaded `7z Deflate` (**77.15 MB/s**) with a tighter compression ratio (**17.50% vs. 19.87%**).
+* **Peak extraction speed & minimal container overhead:** `PulsarV2-zstd` leads extraction on `linux-src` (**810.79 MB/s**), `enwik9` (**1,634.39 MB/s**), and `coco-val2017` (**855.31 MB/s**), while `PulsarV2-stored` adds only **0.00%–0.56%** container metadata overhead (versus `4.75%` for `tar` on `linux-src`).
 
-### Running Benchmarks
-
-Requires `zip`, `7z`, `tar`, `pigz`, and `zstd` for the full comparison. Missing tools are automatically skipped.
+### Reproducing Benchmarks
 
 ```bash
 go build -o ./plsr ./cmd
+go build -o ./bench ./benchmarks
 
-mkdir -p ~/benchmark-tmp
-
-TMPDIR="$HOME/benchmark-tmp" go run ./benchmarks \
-    -plsr ./plsr \
-    -input ./testdata5GB \
-    -runs 3
+mkdir -p /var/tmp/pulsar-bench
+sudo TMPDIR=/var/tmp/pulsar-bench ./bench \
+  -plsr ./plsr \
+  -input datasets/linux-src,datasets/enwik9,datasets/silesia_10x,datasets/coco-val2017 \
+  -versions 2 \
+  -codecs zstd,deflate,stored \
+  -chunk-sizes 4096,8192 \
+  -workers 0 \
+  -baselines all \
+  -runs 5
+rm -rf /var/tmp/pulsar-bench
 ```
 
 ---
@@ -204,7 +188,7 @@ TMPDIR="$HOME/benchmark-tmp" go run ./benchmarks \
 +----------+-------------+-------------------+----------+
 ```
 
-### V2 (Chunk-Based)
+### V2 (Multi-File Chunked)
 
 ```text
 +----------+--------------+--------------------------+----------+
@@ -212,7 +196,7 @@ TMPDIR="$HOME/benchmark-tmp" go run ./benchmarks \
 +----------+--------------+--------------------------+----------+
 ```
 
-In **V2**, `--chunk-size 0` dynamically scales each file's chunk size between `64 KB` and `4096 KB` (snapped to powers of 2 via `fileSize / (workers * 2)`), keeping small files unsplit while saturating worker threads on large files. The central directory stores filenames, byte offsets, original/compressed sizes, compression methods, and CRC32 checksums, allowing metadata inspection without scanning payloads and enabling parallel chunk-level decompression.
+In **V2**, small files (`< chunkSize / 2`) are packed sequentially into shared chunks while large files are split across chunk boundaries and read in parallel via `ReadAt`. The central file table maps each file entry to its ordered list of `ChunkID`s alongside byte offsets, original/compressed sizes, codecs, and CRC32 checksums—enabling metadata inspection without scanning payloads, parallel chunk-level decompression, and $O(1)$ random access to individual files.
 
 ---
 
@@ -221,8 +205,9 @@ In **V2**, `--chunk-size 0` dynamically scales each file's chunk size between `6
 ```text
 Pulsar/
 ├── cmd/            # CLI entry point and subcommands (create, extract, list, info)
-├── internal/       # Core archiver: V1/V2 writers, reader, chunker, sync.Pool, DEFLATE, CRC32
-├── benchmarks/     # Comparative benchmark harness
+├── internal/       # Core archiver: V1/V2 writers, reader, chunker, sync.Pool, Zstd/DEFLATE, CRC32
+├── benchmarks/     # Comparative cold-cache benchmark harness
+├── docs/           # Benchmark charts and documentation assets
 ├── go.mod          # Go module definition (Go 1.27.1)
 └── LICENSE         # MIT License
 ```
@@ -232,10 +217,11 @@ Pulsar/
 ## Development Roadmap
 
 - [x] Implement chunk-based parallel compression and extraction (V2).
-- [x] Implement adaptive per-file dynamic chunking and power-of-2 `sync.Pool` buffer recycling.
-- [x] Add Zstandard (`zstd`) support.
-- [ ] Improve extraction safety and partial/single-file extraction.
-- [ ] Package for Arch Linux (AUR) and add desktop file-manager integration.
+- [x] Implement multi-file small-file chunk packing and parallel cold-disk file reads.
+- [x] Implement adaptive/dynamic chunking and power-of-2 `sync.Pool` buffer recycling.
+- [x] Add Zstandard (`zstd`), DEFLATE (`deflate`), and uncompressed (`stored`) codecs with presets.
+- [ ] Add single-file and multi-file selective random-access extraction (`plsr extract <archive> [paths...]`).
+- [ ] Polish CLI flags, Windows cross-platform support, and automated GitHub Releases.
 
 ---
 
