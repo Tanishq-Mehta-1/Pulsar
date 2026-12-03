@@ -1,4 +1,4 @@
-# Pulsar (`plsr`)
+<h1 align="center">P U L S ✦ R</h1>
 
 <p align="center">
   <strong>A fast, concurrent lossless file archiver written in Go.</strong>
