@@ -6,6 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Version" />
+  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
   <img src="https://img.shields.io/badge/Format-V1%20%7C%20V2%20Multi--File%20Chunked-blueviolet?style=flat-square" alt="Archive Format" />
 </p>
@@ -17,19 +18,30 @@
 - **V1 & V2 Formats:** File-level parallel archiving (`v1`) and multi-file chunked archiving (`v2`, default) with $O(1)$ selective file/directory extraction.
 - **Parallel Cold-Disk I/O:** Concurrent file reads (`ReadAt` for large files, parallel staging for small files) and bounded worker pools with codec-aware auto concurrency.
 - **Codecs & Presets:** Supports **Zstandard (`zstd`)**, **DEFLATE (`deflate`)**, and **Stored (`stored`)** with `fast`, `balanced`, and `max` presets, plus fixed or dynamic (`--chunk-size 0`) chunking.
-- **Integrity & Memory Efficiency:** Per-file (V1) and per-chunk (V2) IEEE CRC32 verification with power-of-2 `sync.Pool` buffer recycling.
+- **Cross-Platform & Verified:** Runs natively on **Linux**, **macOS**, and **Windows** with per-file (V1) and per-chunk (V2) IEEE CRC32 integrity checks and `sync.Pool` buffer recycling.
 
 ---
 
 ## Installation
 
-### Build from Source
+### Build from Source (Linux / macOS / Windows)
 
 ```bash
-git clone [https://github.com/Tanishq-Mehta-1/Pulsar.git](https://github.com/Tanishq-Mehta-1/Pulsar.git)
+git clone https://github.com/Tanishq-Mehta-1/Pulsar.git
 cd Pulsar
+
+# Linux / macOS
 go build -o ./plsr ./cmd
 sudo install -m 755 plsr /usr/local/bin/plsr
+
+# Windows (PowerShell)
+go build -o .\plsr.exe .\cmd
+```
+
+### Arch Linux (`PKGBUILD`)
+
+```bash
+cd packaging/aur && makepkg -si
 ```
 
 ---
