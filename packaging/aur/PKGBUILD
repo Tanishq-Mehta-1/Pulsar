@@ -10,7 +10,7 @@ license=('MIT')
 depends=('glibc')
 makedepends=('go')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('4e8367738b7b492f610f17231612329af6b4e1b51840123767798b153a174cdd')
 
 build() {
   cd "Pulsar-$pkgver"

@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -44,18 +43,6 @@ type RunMetrics struct {
 }
 
 type Benchmark func(archivePath, input, output string, originalSize int64, cold bool) (RunMetrics, error)
-
-const posixFadvDontNeed = 4 // POSIX_FADV_DONTNEED on Linux
-
-// evictFileCache tells the Linux kernel to drop cached pages for a single file.
-func evictFileCache(path string) {
-	f, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _, _ = syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, posixFadvDontNeed, 0, 0)
-}
 
 // dropKernelCaches drops page cache, dentries, and inodes if running as root.
 func dropKernelCaches() bool {
@@ -187,16 +174,6 @@ func readProcDiskBytes(rootPID int) uint64 {
 	}
 
 	return total
-}
-
-func maxRSSMB(cmd *exec.Cmd) float64 {
-	if cmd == nil || cmd.ProcessState == nil {
-		return 0
-	}
-	if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil {
-		return float64(ru.Maxrss) / 1024.0
-	}
-	return 0
 }
 
 type phaseStats struct {

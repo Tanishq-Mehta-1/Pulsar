@@ -9,6 +9,6 @@ pkgbase = plsr
 	makedepends = go
 	depends = glibc
 	source = plsr-1.0.0.tar.gz::https://github.com/Tanishq-Mehta-1/Pulsar/archive/refs/tags/v1.0.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 4e8367738b7b492f610f17231612329af6b4e1b51840123767798b153a174cdd
 
 pkgname = plsr
