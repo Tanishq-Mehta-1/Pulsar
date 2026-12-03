@@ -26,7 +26,7 @@
 ### Build from Source
 
 ```bash
-git clone https://github.com/Tanishq-Mehta-1/Pulsar.git
+git clone [https://github.com/Tanishq-Mehta-1/Pulsar.git](https://github.com/Tanishq-Mehta-1/Pulsar.git)
 cd Pulsar
 go build -o ./plsr ./cmd
 sudo install -m 755 plsr /usr/local/bin/plsr
@@ -89,10 +89,10 @@ plsr info backup.plsr
 
 Evaluated via `benchmarks/bench.go` over **5-run medians** with **cold OS page caches** (`drop_caches` / `POSIX_FADV_DONTNEED` before every pass) and **SHA-256 verification** across four standard workloads:
 
-* **`linux-src`** (`1.41 GB`, 86,618 files) — Linux kernel source tree (high-inode small files)
-* **`enwik9`** (`953.67 MB`, 1 file) — Large Text Compression Benchmark XML corpus
-* **`silesia_10x`** (`2.22 GB`, 132 files) — 10× Silesia Corpus (mixed binaries, text, imagery)
-* **`coco-val2017`** (`776.96 MB`, 5,000 files) — COCO validation JPEGs (pre-compressed media)
+- **`linux-src`** (`1.41 GB`, 86,618 files) — Linux kernel source tree (high-inode small files)
+- **`enwik9`** (`953.67 MB`, 1 file) — Large Text Compression Benchmark XML corpus
+- **`silesia_10x`** (`2.22 GB`, 132 files) — 10× Silesia Corpus (mixed binaries, text, imagery)
+- **`coco-val2017`** (`776.96 MB`, 5,000 files) — COCO validation JPEGs (pre-compressed media)
 
 <p align="center">
   <img src="benchmarks/docs/throughput_comparison.png" alt="Cold-Cache Compression and Extraction Throughput Across All 17 Configurations" width="100%" />
@@ -120,9 +120,36 @@ Evaluated via `benchmarks/bench.go` over **5-run medians** with **cold OS page c
 
 *(Full raw logs across all 17 configurations are in [`benchmark_results.txt`](benchmarks/benchmark_results.txt).)*
 
-* **Multi-file cold-disk throughput:** On `linux-src` (86,618 files), `PulsarV2-zstd` (8 MB) compresses **3.5× faster** than `tar + zstd` (**299.83 vs. 85.44 MB/s**) and **18% faster** than `SquashFS-zstd` (**254.31 MB/s**) with lower peak RAM (**756.1 vs. 777.8 MB**).
-* **DEFLATE advantage:** `PulsarV2-deflate` (4 MB) hits **342.12 MB/s** on `linux-src`—**3.9× faster** than `tar + pigz` (**87.37 MB/s**) and **4.4× faster** than `7z Deflate` (**77.15 MB/s**) with a tighter ratio (**17.50% vs. 19.87%**).
-* **Peak extraction & low overhead:** `PulsarV2-zstd` leads extraction on `linux-src` (**800.93 MB/s**), `enwik9` (**1,634.39 MB/s**), and `coco-val2017` (**855.31 MB/s**), while `PulsarV2-stored` adds **0.00%–0.56%** container metadata overhead (vs. `4.75%` for `tar` on `linux-src`).
+- **Multi-file cold-disk throughput:** On `linux-src` (86,618 files), `PulsarV2-zstd` (8 MB) compresses **3.5× faster** than `tar + zstd` (**299.83 vs. 85.44 MB/s**) and **18% faster** than `SquashFS-zstd` (**254.31 MB/s**) with lower peak RAM (**756.1 vs. 777.8 MB**).
+- **DEFLATE advantage:** `PulsarV2-deflate` (4 MB) hits **342.12 MB/s** on `linux-src`—**3.9× faster** than `tar + pigz` (**87.37 MB/s**) and **4.4× faster** than `7z Deflate` (**77.15 MB/s**) with a tighter ratio (**17.50% vs. 19.87%**).
+- **Peak extraction & low overhead:** `PulsarV2-zstd` leads extraction on `linux-src` (**800.93 MB/s**), `enwik9` (**1,634.39 MB/s**), and `coco-val2017` (**855.31 MB/s**), while `PulsarV2-stored` adds **0.00%–0.56%** container metadata overhead (vs. `4.75%` for `tar` on `linux-src`).
+
+### Speed vs. Ratio Trade-Offs
+
+<summary>View per-workload speed vs. archive size ratio charts</summary>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="benchmarks/docs/tradeoff_linux_src.png" alt="linux-src Speed vs. Ratio" width="100%" /><br />
+      <sub><code>linux-src</code> (86,618 Small Files)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="benchmarks/docs/tradeoff_enwik9.png" alt="enwik9 Speed vs. Ratio" width="100%" /><br />
+      <sub><code>enwik9</code> (953.7 MB XML)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="benchmarks/docs/tradeoff_silesia_10x.png" alt="silesia_10x Speed vs. Ratio" width="100%" /><br />
+      <sub><code>silesia_10x</code> (132 Mixed Files)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="benchmarks/docs/tradeoff_coco_val2017.png" alt="coco-val2017 Speed vs. Ratio" width="100%" /><br />
+      <sub><code>coco-val2017</code> (5,000 JPEGs)</sub>
+    </td>
+  </tr>
+</table>
 
 ### Reproducing Benchmarks
 
