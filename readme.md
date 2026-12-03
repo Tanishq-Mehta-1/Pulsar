@@ -55,7 +55,7 @@ sudo install plsr /usr/local/bin/plsr
 | Command | Description |
 | :--- | :--- |
 | `plsr create <archive> <inputs...> [flags]` | Create a new `.plsr` archive from files and/or directories |
-| `plsr extract <archive> [flags]` | Extract an archive (auto-detects V1/V2 and per-chunk codecs) |
+| `plsr extract <archive> [paths...] [flags]` | Extract all or selected files/directories from an archive (auto-detects V1/V2 and per-chunk codecs) |
 | `plsr list <archive>` | List all files and directories in an archive as a tree |
 | `plsr info <archive>` | Display archive metadata (version, sizes, ratio, entry/chunk counts, presets) |
 | `plsr help [command]` | Show general or command-specific help |
@@ -94,6 +94,9 @@ plsr create backup.plsr ./project ./notes.txt -o ./archives --preset max
 
 # Extract an archive (auto-detects V1/V2 and codecs)
 plsr extract backup.plsr -o ./output
+
+# Extract specific files and directory subtrees (V2 only decompresses touched chunks)
+plsr extract backup.plsr project/src/main.go project/docs/ -o ./output --workers 8
 
 # List archive contents
 plsr list backup.plsr

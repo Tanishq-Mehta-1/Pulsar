@@ -123,5 +123,6 @@ func DeserializeFileEntry(data []byte) (*FileEntry, int, error) {
 		CompressionMethod: compressionMethod,
 		Checksum:          checksum,
 		Type:              entryType,
+		Codec:             codec,
 	}, FileEntryLength + int(filenameLen), nil
 }

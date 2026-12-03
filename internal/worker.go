@@ -116,6 +116,7 @@ func WriteArchiveV1(
 			CompressedSize:    res.CompressedSize,
 			CompressionMethod: res.CompressionMethod,
 			Checksum:          res.Checksum,
+			Codec:             res.Codec,
 		}
 
 		writer.Files = append(writer.Files, entry)

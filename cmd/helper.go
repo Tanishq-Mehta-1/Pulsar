@@ -33,10 +33,11 @@ Examples:
 
 	"extract": `
 Usage:
-  plsr extract <archive> [-o <directory>] [--workers N]
+  plsr extract <archive> [paths...] [-o <directory>] [--workers N]
 
 Description:
-  Extract files and directories from an archive (auto-detects v1/v2 format and per-chunk/entry codecs).
+  Extract all or selected files and directories from an archive (auto-detects v1/v2 format and per-chunk/entry codecs).
+  When [paths...] are provided, only matching files and directory subtrees are extracted (v2 only decompresses touched chunks).
   Preserves nested directory structures and empty directories.
 
 Options:
@@ -46,7 +47,7 @@ Options:
 Examples:
   plsr extract backup.plsr
   plsr extract backup.plsr -o ./output
-  plsr extract backup.plsr --workers 8
+  plsr extract backup.plsr src/main.go docs/ -o ./output --workers 8
 `,
 
 	"list": `

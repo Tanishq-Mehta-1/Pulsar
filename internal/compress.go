@@ -26,6 +26,7 @@ type ResultCompress struct {
 	CompressedSize    uint64
 	Checksum          uint32
 	CompressionMethod CompressionMethod
+	Codec             uint8
 	Err               error
 }
 
@@ -52,6 +53,7 @@ func CompressFile(job JobCompress) (res ResultCompress) {
 
 	res.Path = job.Path
 	res.CompressionMethod = job.CompressionMethod
+	res.Codec = job.Codec
 
 	fileName := job.ArchivePath
 	if fileName == "" {

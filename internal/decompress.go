@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 )
 
 type JobDecompress struct {
@@ -20,6 +21,7 @@ type SpanWriteTarget struct {
 	DstOffset     int64
 	OffsetInChunk uint32
 	Length        uint32
+	Remaining     *atomic.Int32
 }
 
 type JobDecompressChunk struct {
@@ -194,12 +196,20 @@ func DecompressChunk(
 	}
 
 	for _, t := range job.Targets {
+		if uint64(t.OffsetInChunk)+uint64(t.Length) > uint64(len(data)) {
+			return fmt.Errorf("DECOMPRESS::span out of bounds for ChunkID %d", job.Chunk.ChunkID)
+		}
 		n, err := t.DstFile.WriteAt(data[t.OffsetInChunk:t.OffsetInChunk+t.Length], t.DstOffset)
 		if err != nil {
 			return fmt.Errorf("DECOMPRESS::%w", err)
 		}
 		if uint32(n) != t.Length {
 			return fmt.Errorf("DECOMPRESS::wrote %d bytes instead of %d", n, t.Length)
+		}
+		if t.Remaining != nil && t.Remaining.Add(-1) == 0 {
+			if err := t.DstFile.Close(); err != nil {
+				return fmt.Errorf("DECOMPRESS::%w", err)
+			}
 		}
 	}
 

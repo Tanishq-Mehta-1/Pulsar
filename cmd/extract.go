@@ -5,7 +5,7 @@ import (
 	archive "pulsar/internal"
 )
 
-func extract(path string, dst string, numWorkers int) error {
+func extract(path string, dst string, numWorkers int, targets []string) error {
 
 	reader := archive.ArchiveReader{}
 	if err := reader.OpenArchive(path); err != nil {
@@ -21,12 +21,14 @@ func extract(path string, dst string, numWorkers int) error {
 		// fmt.Printf("Workers assigned: %d", numWorkers)
 	}
 
-	if dst == "" {
-
-	}
-
-	if err := reader.ExtractAllConcurrent(dst, numWorkers); err != nil {
-		return err
+	if len(targets) == 0 {
+		if err := reader.ExtractAllConcurrent(dst, numWorkers); err != nil {
+			return err
+		}
+	} else {
+		if err := reader.ExtractSelectedConcurrent(dst, targets, numWorkers); err != nil {
+			return err
+		}
 	}
 
 	if dst != "" {

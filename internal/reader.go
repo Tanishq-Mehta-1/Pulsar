@@ -7,7 +7,10 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 )
 
 type ArchiveReader struct {
@@ -486,8 +489,132 @@ func (reader *ArchiveReader) ExtractFile(
 	return nil
 }
 
+// normalizeTargetPath converts a user-supplied selector into a canonical
+// slash-separated archive path and rejects empty or traversal paths.
+func normalizeTargetPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("READER::empty target path")
+	}
+
+	slash := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(slash, "/") {
+		return "", fmt.Errorf("READER::invalid target path: %s", raw)
+	}
+
+	cleaned := path.Clean(slash)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	cleaned = strings.Trim(cleaned, "/")
+
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("READER::invalid target path: %s", raw)
+	}
+	if !filepath.IsLocal(filepath.FromSlash(cleaned)) {
+		return "", fmt.Errorf("READER::invalid target path: %s", raw)
+	}
+
+	return cleaned, nil
+}
+
+func normalizeArchiveEntryPath(raw string) string {
+	slash := strings.ReplaceAll(raw, "\\", "/")
+	cleaned := strings.TrimPrefix(path.Clean(slash), "./")
+	return strings.TrimSuffix(cleaned, "/")
+}
+
+func matchesTarget(entryPath, target string) bool {
+	return entryPath == target || strings.HasPrefix(entryPath, target+"/")
+}
+
+func safeOutputPath(outputDir, archiveFilename string) (string, error) {
+	relSlash := filepath.FromSlash(archiveFilename)
+	if !filepath.IsLocal(relSlash) {
+		return "", fmt.Errorf("READER::invalid archive path: %s", archiveFilename)
+	}
+
+	cleanDst := filepath.Clean(outputDir)
+	targetPath := filepath.Join(cleanDst, relSlash)
+	rel, err := filepath.Rel(cleanDst, targetPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("READER::archive path escapes output directory: %s", archiveFilename)
+	}
+
+	return targetPath, nil
+}
+
+func filterSelectedIndices(targets []string, count int, nameAt func(int) string) ([]int, error) {
+	if len(targets) == 0 {
+		indices := make([]int, count)
+		for i := range count {
+			indices[i] = i
+		}
+		return indices, nil
+	}
+
+	matched := make([]bool, len(targets))
+	var indices []int
+	for idx := range count {
+		entryPath := normalizeArchiveEntryPath(nameAt(idx))
+		entryMatched := false
+		for ti, target := range targets {
+			if matchesTarget(entryPath, target) {
+				matched[ti] = true
+				entryMatched = true
+			}
+		}
+		if entryMatched {
+			indices = append(indices, idx)
+		}
+	}
+
+	var missing []string
+	for ti, ok := range matched {
+		if !ok {
+			missing = append(missing, targets[ti])
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("READER::target path(s) not found in archive: %s", strings.Join(missing, ", "))
+	}
+
+	return indices, nil
+}
+
 func (reader *ArchiveReader) ExtractAllConcurrent(
 	outputDir string,
+	numWorkers int) error {
+	return reader.extractConcurrent(outputDir, nil, numWorkers)
+}
+
+// ExtractSelectedConcurrent extracts only the entries matching targets (exact
+// files or directory subtrees) from a V1 or V2 archive.
+func (reader *ArchiveReader) ExtractSelectedConcurrent(
+	outputDir string,
+	targets []string,
+	numWorkers int) error {
+
+	if len(targets) == 0 {
+		return reader.ExtractAllConcurrent(outputDir, numWorkers)
+	}
+
+	normalized := make([]string, 0, len(targets))
+	seen := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		norm, err := normalizeTargetPath(t)
+		if err != nil {
+			return err
+		}
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			normalized = append(normalized, norm)
+		}
+	}
+
+	return reader.extractConcurrent(outputDir, normalized, numWorkers)
+}
+
+func (reader *ArchiveReader) extractConcurrent(
+	outputDir string,
+	targets []string,
 	numWorkers int) error {
 
 	if reader.Status != Active {
@@ -504,24 +631,34 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 
 	switch reader.Version {
 	case 1:
-		jobs := make([]JobDecompress, 0, len(reader.Files))
+		selected, err := filterSelectedIndices(targets, len(reader.Files), func(i int) string {
+			return reader.Files[i].Filename
+		})
+		if err != nil {
+			return err
+		}
 
-		// fmt.Println("Files in archive:", len(reader.Files))
-
-		for _, entry := range reader.Files {
-			newEntry := entry
-
-			if !filepath.IsLocal(filepath.FromSlash(entry.Filename)) {
-				return fmt.Errorf("READER::invalid archive path: %s", entry.Filename)
+		jobs := make([]JobDecompress, 0, len(selected))
+		for _, idx := range selected {
+			entry := reader.Files[idx]
+			if _, err := safeOutputPath(outputDir, entry.Filename); err != nil {
+				return err
 			}
-
-			jobs = append(jobs, JobDecompress{Entry: newEntry, OutputDir: outputDir})
+			jobs = append(jobs, JobDecompress{Entry: entry, OutputDir: outputDir})
 		}
 
 		return StartDecompressionPool(jobs, reader, numWorkers)
 	case 2:
+		selected, err := filterSelectedIndices(targets, len(reader.FilesV2), func(i int) string {
+			return reader.FilesV2[i].Filename
+		})
+		if err != nil {
+			return err
+		}
+
 		createdDirs := make(map[string]bool)
 		fileMap := make(map[uint32]*os.File)
+		remainingMap := make(map[uint32]*atomic.Int32)
 
 		success := false
 		defer func() {
@@ -533,12 +670,13 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 			}
 		}()
 
-		//create all directories and file destinations in advance
-		for _, entry := range reader.FilesV2 {
-			if !filepath.IsLocal(filepath.FromSlash(entry.Filename)) {
-				return fmt.Errorf("READER::invalid archive path: %s", entry.Filename)
+		// Create required directories and destination files for selected entries.
+		for _, idx := range selected {
+			entry := reader.FilesV2[idx]
+			targetPath, err := safeOutputPath(outputDir, entry.Filename)
+			if err != nil {
+				return err
 			}
-			targetPath := filepath.Join(outputDir, filepath.FromSlash(entry.Filename))
 
 			dirToCreate := targetPath
 			if entry.Type == File {
@@ -557,28 +695,42 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 				if err != nil {
 					return err
 				}
+				if len(entry.Spans) == 0 {
+					if err := dst.Close(); err != nil {
+						return err
+					}
+					continue
+				}
 				fileMap[entry.FileID] = dst
+				var rem atomic.Int32
+				rem.Store(int32(len(entry.Spans)))
+				remainingMap[entry.FileID] = &rem
 			}
 		}
 
-		//create a map of chunks and their respective spans
+		// Map only the chunks touched by selected entries.
 		targetsByChunk := make([][]SpanWriteTarget, len(reader.ChunksV2))
-		for _, entry := range reader.FilesV2 {
+		for _, idx := range selected {
+			entry := reader.FilesV2[idx]
 			if entry.Type != File || len(entry.Spans) == 0 {
 				continue
 			}
 			dstFile := fileMap[entry.FileID]
+			rem := remainingMap[entry.FileID]
 			var dstOffset int64
 
 			for _, span := range entry.Spans {
+				if int(span.ChunkID) >= len(reader.ChunksV2) {
+					return fmt.Errorf("READER::invalid chunk ID %d for %s", span.ChunkID, entry.Filename)
+				}
 				targetsByChunk[span.ChunkID] = append(targetsByChunk[span.ChunkID], SpanWriteTarget{
 					DstFile:       dstFile,
 					DstOffset:     dstOffset,
 					OffsetInChunk: span.OffsetInChunk,
 					Length:        span.Length,
+					Remaining:     rem,
 				})
 
-				//offset in destination file
 				dstOffset += int64(span.Length)
 			}
 		}
@@ -598,12 +750,6 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 			return err
 		}
 
-		for _, file := range fileMap {
-			if err := file.Close(); err != nil {
-				return err
-			}
-		}
-
 		success = true
 
 	default:
@@ -611,7 +757,6 @@ func (reader *ArchiveReader) ExtractAllConcurrent(
 	}
 
 	return nil
-
 }
 
 func (reader *ArchiveReader) extractCompressed(
