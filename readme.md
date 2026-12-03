@@ -118,7 +118,7 @@ Evaluated via `benchmarks/bench.go` over **5-run medians** with **cold OS page c
 | | `SquashFS-zstd` | Auto, 1 MB | 99.23% | 465.22 | 646.03 | 500.5 MB |
 | | `tar + zstd` | `-T0 -3` | **98.94%** | 168.82 | 621.12 | **99.6 MB** |
 
-*(Full raw logs across all 17 configurations are in [`benchmark_results.txt`](benchmark_results.txt).)*
+*(Full raw logs across all 17 configurations are in [`benchmark_results.txt`](benchmarks/benchmark_results.txt).)*
 
 * **Multi-file cold-disk throughput:** On `linux-src` (86,618 files), `PulsarV2-zstd` (8 MB) compresses **3.5× faster** than `tar + zstd` (**299.83 vs. 85.44 MB/s**) and **18% faster** than `SquashFS-zstd` (**254.31 MB/s**) with lower peak RAM (**756.1 vs. 777.8 MB**).
 * **DEFLATE advantage:** `PulsarV2-deflate` (4 MB) hits **342.12 MB/s** on `linux-src`—**3.9× faster** than `tar + pigz` (**87.37 MB/s**) and **4.4× faster** than `7z Deflate` (**77.15 MB/s**) with a tighter ratio (**17.50% vs. 19.87%**).
