@@ -3,215 +3,364 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	archive "pulsar/internal"
 	"strconv"
 	"strings"
 )
 
-var errInvalidExtractUsage = errors.New("invalid extract usage")
+var version = "dev"
+
+var (
+	errHelpRequested       = errors.New("help requested")
+	errInvalidExtractUsage = errors.New("invalid extract usage")
+	errInvalidCreateUsage  = errors.New("invalid create usage")
+)
+
+type createOptions struct {
+	archivePath string
+	files       []string
+	dirs        []string
+	outputDir   string
+	version     int
+	numWorkers  int
+	chunkSize   uint32
+	codec       string
+	preset      archive.CompressionMethod
+	quiet       bool
+}
+
+type extractOptions struct {
+	outputDir  string
+	numWorkers int
+	targets    []string
+	quiet      bool
+}
 
 func main() {
-	if len(os.Args) < 2 {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(arguments []string) int {
+	if len(arguments) == 0 {
 		handle_invalid("")
-		return
+		return 2
 	}
 
-	//profiling
-	// f, err := os.Create("cpu.prof")
-	// if err != nil {
-	// 	panic(err)
-	// }
-	// defer f.Close()
-
-	// if err := pprof.StartCPUProfile(f); err != nil {
-	// 	panic(err)
-	// }
-	// defer pprof.StopCPUProfile()
-
-	arguments := os.Args[1:]
-
-	if arguments[0] == "help" {
+	switch arguments[0] {
+	case "-h", "--help", "help":
 		command := ""
 		if len(arguments) > 1 {
 			command = arguments[1]
 		}
 		handle_invalid(command)
-		return
+		return 0
+
+	case "-V", "--version", "version":
+		fmt.Printf("plsr %s\n", version)
+		return 0
 	}
 
 	if len(arguments) < 2 {
-		handle_invalid("")
-		return
+		handle_invalid(arguments[0])
+		return 2
 	}
 
 	switch arguments[0] {
-
 	case "list":
-		archivePath := arguments[1]
-
-		if err := list(archivePath); err != nil {
-			log.Fatal(fmt.Errorf("PLSR::%w", err))
+		if arguments[1] == "-h" || arguments[1] == "--help" {
+			handle_invalid("list")
+			return 0
+		}
+		if len(arguments) != 2 {
+			handle_invalid("list")
+			return 2
+		}
+		if err := list(arguments[1]); err != nil {
+			printError(cleanError(err))
+			return 1
 		}
 
 	case "extract":
-		archivePath := arguments[1]
-		outputDir, numWorkers, targets, err := parseExtractArgs(arguments[2:])
+		if arguments[1] == "-h" || arguments[1] == "--help" {
+			handle_invalid("extract")
+			return 0
+		}
+		opts, err := parseExtractArgs(arguments[2:])
 		if err != nil {
-			if errors.Is(err, errInvalidExtractUsage) {
-				handle_invalid(arguments[0])
-				return
+			if errors.Is(err, errHelpRequested) {
+				handle_invalid("extract")
+				return 0
 			}
-			log.Fatal(fmt.Errorf("PLSR::EXTRACT::%w", err))
+			if errors.Is(err, errInvalidExtractUsage) {
+				handle_invalid("extract")
+				return 2
+			}
+			printError(cleanError(err))
+			return 1
 		}
 
-		if err := extract(archivePath, outputDir, numWorkers, targets); err != nil {
-			log.Fatal(fmt.Errorf("PLSR::%w", err))
+		if err := extract(arguments[1], opts.outputDir, opts.numWorkers, opts.targets, opts.quiet); err != nil {
+			printError(cleanError(err))
+			return 1
 		}
 
 	case "create":
-		if len(arguments) <= 2 {
-			handle_invalid(arguments[0])
-			return
+		if arguments[1] == "-h" || arguments[1] == "--help" {
+			handle_invalid("create")
+			return 0
 		}
-		archivePath := arguments[1]
-
-		var dirs, files []string
-		numWorkers := 0
-		outputDir := ""
-		version := 2
-		chunkSize := 4096 //default 4MB
-		codec := "zstd"
-		preset := archive.Default
-		takingFiles := true
-
-		for i, n := 2, len(arguments); i < n; i++ {
-			arg := arguments[i]
-
-			if arg == "--workers" && i+1 < n {
-				takingFiles = false
-				var err error
-				numWorkers, err = strconv.Atoi(arguments[i+1])
-				if err != nil {
-					log.Fatal(fmt.Errorf("PLSR::CREATE::%w", err))
-				}
-
-				if numWorkers < 0 {
-					log.Fatal(fmt.Errorf("PLSR::EXTRACT::invalid numWorkers: %d", numWorkers))
-				}
-
-				i++
-			} else if arg == "-o" && i+1 < n {
-				takingFiles = false
-				outputDir = arguments[i+1]
-				i++
-			} else if arg == "-v" && i+1 < n {
-				takingFiles = false
-				var err error
-				version, err = strconv.Atoi(arguments[i+1])
-				if err != nil {
-					log.Fatal(fmt.Errorf("PLSR::CREATE::%w", err))
-				}
-				i++
-			} else if arg == "--codec" && i+1 < n {
-				takingFiles = false
-				codec = arguments[i+1]
-				i++
-			} else if arg == "--preset" && i+1 < n {
-				takingFiles = false
-				switch arguments[i+1] {
-				case "balanced":
-					preset = archive.Default
-				case "max":
-					preset = archive.BestCompression
-				case "fast":
-					preset = archive.BestSpeed
-				default:
-					log.Fatal(fmt.Errorf("PLSR::CREATE::invalid preset value: %s", arguments[i+1]))
-				}
-
-				i++
-			} else if arg == "--chunk-size" && i+1 < n {
-				takingFiles = false
-				var err error
-				chunkSize, err = strconv.Atoi(arguments[i+1])
-
-				if chunkSize < 0 {
-					log.Fatal(fmt.Errorf("PLSR::CREATE::invalid chunk size: %d", chunkSize))
-				}
-
-				if err != nil {
-					log.Fatal(fmt.Errorf("PLSR::CREATE::%w", err))
-				}
-
-				i++
-			} else {
-				if !takingFiles {
-					handle_invalid(arguments[0])
-					return
-				}
-
-				var err error
-				if files, dirs, err = processArg(arg, files, dirs); err != nil {
-					log.Fatal(fmt.Errorf("PLSR::CREATE::%w", err))
-				}
+		opts, err := parseCreateArgs(arguments[1], arguments[2:])
+		if err != nil {
+			if errors.Is(err, errHelpRequested) {
+				handle_invalid("create")
+				return 0
 			}
+			if errors.Is(err, errInvalidCreateUsage) {
+				handle_invalid("create")
+				return 2
+			}
+			printError(cleanError(err))
+			return 1
 		}
 
-		if err := create(archivePath, files, dirs, outputDir, version, numWorkers, uint32(chunkSize), codec, preset); err != nil {
-			log.Fatal(fmt.Errorf("PLSR::%w", err))
+		if err := create(opts.archivePath, opts.files, opts.dirs, opts.outputDir, opts.version, opts.numWorkers, opts.chunkSize, opts.codec, opts.preset, opts.quiet); err != nil {
+			printError(cleanError(err))
+			return 1
 		}
 
 	case "info":
-
+		if arguments[1] == "-h" || arguments[1] == "--help" {
+			handle_invalid("info")
+			return 0
+		}
 		if len(arguments) != 2 {
 			handle_invalid("info")
-			return
+			return 2
 		}
 
 		info, err := getArchiveInfo(arguments[1])
 		if err != nil {
-			log.Fatal(fmt.Errorf("PLSR::%w", err))
+			printError(cleanError(err))
+			return 1
 		}
 
 		printArchiveInfo(info)
 
+	case "completion":
+		if arguments[1] == "-h" || arguments[1] == "--help" {
+			handle_invalid("completion")
+			return 0
+		}
+		if len(arguments) != 2 {
+			handle_invalid("completion")
+			return 2
+		}
+		if err := printCompletion(arguments[1]); err != nil {
+			printError(err)
+			return 2
+		}
+
 	default:
 		handle_invalid(arguments[0])
+		return 2
 	}
+
+	return 0
 }
 
-func parseExtractArgs(args []string) (outputDir string, numWorkers int, targets []string, err error) {
-	for i, n := 0, len(args); i < n; i++ {
-		arg := args[i]
+func splitFlagValue(arg string) (flag string, val string, hasVal bool) {
+	if idx := strings.IndexByte(arg, '='); idx != -1 {
+		return arg[:idx], arg[idx+1:], true
+	}
+	return arg, "", false
+}
 
-		if arg == "-o" {
-			if i+1 >= n {
-				return "", 0, nil, errInvalidExtractUsage
-			}
-			outputDir = args[i+1]
-			i++
-		} else if arg == "--workers" {
-			if i+1 >= n {
-				return "", 0, nil, errInvalidExtractUsage
-			}
-			numWorkers, err = strconv.Atoi(args[i+1])
-			if err != nil {
-				return "", 0, nil, err
-			}
-			if numWorkers < 0 {
-				return "", 0, nil, fmt.Errorf("invalid worker count: %d", numWorkers)
-			}
-			i++
-		} else if arg == "--" {
-			targets = append(targets, args[i+1:]...)
+func nextFlagValue(args []string, i *int, inlineVal string, hasInline bool, usageErr error) (string, error) {
+	if hasInline {
+		if inlineVal == "" {
+			return "", usageErr
+		}
+		return inlineVal, nil
+	}
+	if *i+1 >= len(args) {
+		return "", usageErr
+	}
+	*i++
+	return args[*i], nil
+}
+
+func parseExtractArgs(args []string) (extractOptions, error) {
+	var opts extractOptions
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			opts.targets = append(opts.targets, args[i+1:]...)
 			break
-		} else if strings.HasPrefix(arg, "-") {
-			return "", 0, nil, errInvalidExtractUsage
-		} else {
-			targets = append(targets, arg)
+		}
+
+		flagName, inlineVal, hasInline := splitFlagValue(arg)
+		switch flagName {
+		case "-h", "--help":
+			return opts, errHelpRequested
+		case "-q", "--quiet":
+			if hasInline {
+				return opts, errInvalidExtractUsage
+			}
+			opts.quiet = true
+		case "-o":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidExtractUsage)
+			if err != nil {
+				return opts, err
+			}
+			opts.outputDir = val
+		case "--workers":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidExtractUsage)
+			if err != nil {
+				return opts, err
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return opts, err
+			}
+			if n < 0 {
+				return opts, fmt.Errorf("invalid worker count: %d", n)
+			}
+			opts.numWorkers = n
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return opts, errInvalidExtractUsage
+			}
+			opts.targets = append(opts.targets, arg)
 		}
 	}
-	return outputDir, numWorkers, targets, nil
+
+	return opts, nil
+}
+
+func parseCreateArgs(archivePath string, args []string) (createOptions, error) {
+	opts := createOptions{
+		archivePath: archivePath,
+		version:     2,
+		chunkSize:   4096,
+		codec:       "zstd",
+		preset:      archive.Default,
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			for _, inputPath := range args[i+1:] {
+				var err error
+				if opts.files, opts.dirs, err = processArg(inputPath, opts.files, opts.dirs); err != nil {
+					return opts, err
+				}
+			}
+			break
+		}
+
+		flagName, inlineVal, hasInline := splitFlagValue(arg)
+		switch flagName {
+		case "-h", "--help":
+			return opts, errHelpRequested
+		case "-q", "--quiet":
+			if hasInline {
+				return opts, errInvalidCreateUsage
+			}
+			opts.quiet = true
+		case "-o":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			opts.outputDir = val
+		case "-v":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			v, err := strconv.Atoi(val)
+			if err != nil {
+				return opts, err
+			}
+			opts.version = v
+		case "--workers":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil {
+				return opts, err
+			}
+			if n < 0 {
+				return opts, fmt.Errorf("invalid worker count: %d", n)
+			}
+			opts.numWorkers = n
+		case "--codec":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			opts.codec = val
+		case "--preset":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			switch val {
+			case "balanced":
+				opts.preset = archive.Default
+			case "max":
+				opts.preset = archive.BestCompression
+			case "fast":
+				opts.preset = archive.BestSpeed
+			default:
+				return opts, fmt.Errorf("invalid preset value: %s (expected fast, balanced, or max)", val)
+			}
+		case "--chunk-size":
+			val, err := nextFlagValue(args, &i, inlineVal, hasInline, errInvalidCreateUsage)
+			if err != nil {
+				return opts, err
+			}
+			cs, err := strconv.Atoi(val)
+			if err != nil {
+				return opts, err
+			}
+			if cs < 0 {
+				return opts, fmt.Errorf("invalid chunk size: %d", cs)
+			}
+			opts.chunkSize = uint32(cs)
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return opts, errInvalidCreateUsage
+			}
+			var err error
+			if opts.files, opts.dirs, err = processArg(arg, opts.files, opts.dirs); err != nil {
+				return opts, err
+			}
+		}
+	}
+
+	if len(opts.files) == 0 && len(opts.dirs) == 0 {
+		return opts, errInvalidCreateUsage
+	}
+
+	return opts, nil
+}
+
+func cleanError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, prefix := range []string{
+		"PLSR::", "CREATE::", "EXTRACT::", "INFO::",
+		"WRITERV1::", "WRITERV2::", "READER::", "WORKER::",
+		"COMPRESS::", "DECOMPRESS::", "CODEC::",
+	} {
+		msg = strings.ReplaceAll(msg, prefix, "")
+	}
+	return errors.New(strings.TrimSpace(msg))
 }

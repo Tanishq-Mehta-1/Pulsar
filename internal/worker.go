@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 )
 
 const KB = 1024
@@ -120,6 +121,9 @@ func WriteArchiveV1(
 		}
 
 		writer.Files = append(writer.Files, entry)
+		if writer.Progress != nil {
+			writer.Progress.Add(int64(res.OriginalSize))
+		}
 	}
 
 	return firstErr
@@ -176,6 +180,7 @@ func DecompressionWorker(
 	jobs <-chan JobDecompress,
 	errors chan<- error,
 	archive *os.File,
+	progress *atomic.Int64,
 	wg *sync.WaitGroup,
 ) {
 
@@ -206,6 +211,11 @@ func DecompressionWorker(
 		if err := DecompressFile(&entry, section, job.OutputDir); err != nil {
 			fmt.Println("Decompression error:", err)
 			errors <- err
+			continue
+		}
+
+		if progress != nil {
+			progress.Add(int64(entry.OriginalSize))
 		}
 	}
 }
@@ -226,7 +236,7 @@ func StartDecompressionPool(
 
 	for range workerCount {
 		wg.Add(1)
-		go DecompressionWorker(jobs, errors, reader.OutputFile, &wg)
+		go DecompressionWorker(jobs, errors, reader.OutputFile, reader.Progress, &wg)
 	}
 
 	for _, job := range jobsList {
@@ -402,6 +412,9 @@ func WriteArchiveV2(
 		}
 
 		writer.Chunks = append(writer.Chunks, chunkEntry)
+		if writer.Progress != nil {
+			writer.Progress.Add(int64(res.OriginalSize))
+		}
 	}
 
 	errors <- firstErr
@@ -411,6 +424,7 @@ func ChunkDecompressionWorker(
 	jobs <-chan JobDecompressChunk,
 	errors chan<- error,
 	archive *os.File,
+	progress *atomic.Int64,
 	wg *sync.WaitGroup,
 ) {
 
@@ -420,6 +434,10 @@ func ChunkDecompressionWorker(
 
 		if err := DecompressChunk(job, archive); err != nil {
 			errors <- err
+			continue
+		}
+		if progress != nil {
+			progress.Add(int64(job.Chunk.OriginalSize))
 		}
 	}
 }
@@ -441,7 +459,7 @@ func StartChunkDecompressionPool(
 
 	for range workerCount {
 		wg.Add(1)
-		go ChunkDecompressionWorker(jobs, errors, archive, &wg)
+		go ChunkDecompressionWorker(jobs, errors, archive, reader.Progress, &wg)
 	}
 
 	for _, job := range jobsList {

@@ -20,6 +20,7 @@ type ArchiveReader struct {
 	ChunksV2   []ChunkEntry
 	Version    uint16
 	Status     ObjStatus
+	Progress   *atomic.Int64
 }
 
 func (reader *ArchiveReader) validateChunks() (bool, error) {
@@ -577,6 +578,52 @@ func filterSelectedIndices(targets []string, count int, nameAt func(int) string)
 	}
 
 	return indices, nil
+}
+
+// ExtractBytes returns the total uncompressed bytes that will be processed
+// when extracting the given targets (or the entire archive when targets is empty).
+func (reader *ArchiveReader) ExtractBytes(targets []string) int64 {
+	var normalized []string
+	for _, t := range targets {
+		if norm, err := normalizeTargetPath(t); err == nil {
+			normalized = append(normalized, norm)
+		}
+	}
+
+	switch reader.Version {
+	case 1:
+		selected, err := filterSelectedIndices(normalized, len(reader.Files), func(i int) string {
+			return reader.Files[i].Filename
+		})
+		if err != nil {
+			return 0
+		}
+		var total int64
+		for _, idx := range selected {
+			total += int64(reader.Files[idx].OriginalSize)
+		}
+		return total
+	case 2:
+		selected, err := filterSelectedIndices(normalized, len(reader.FilesV2), func(i int) string {
+			return reader.FilesV2[i].Filename
+		})
+		if err != nil {
+			return 0
+		}
+		seenChunks := make([]bool, len(reader.ChunksV2))
+		var total int64
+		for _, idx := range selected {
+			for _, span := range reader.FilesV2[idx].Spans {
+				if int(span.ChunkID) < len(reader.ChunksV2) && !seenChunks[span.ChunkID] {
+					seenChunks[span.ChunkID] = true
+					total += int64(reader.ChunksV2[span.ChunkID].OriginalSize)
+				}
+			}
+		}
+		return total
+	default:
+		return 0
+	}
 }
 
 func (reader *ArchiveReader) ExtractAllConcurrent(

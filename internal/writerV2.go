@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 type readTask struct {
@@ -36,6 +37,7 @@ type ArchiveWriterV2 struct {
 	ChunkSize  uint32
 	NextFileID uint32
 	Status     ObjStatus
+	Progress   *atomic.Int64
 }
 
 const MAXUINT32 uint32 = 4294967295

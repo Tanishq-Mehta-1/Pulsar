@@ -6,12 +6,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 )
 
 type ArchiveWriterV1 struct {
 	OutputFile *os.File
 	Files      []FileEntry
 	Status     ObjStatus
+	Progress   *atomic.Int64
 }
 
 func (writer *ArchiveWriterV1) CreateArchive(

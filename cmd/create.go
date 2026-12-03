@@ -3,8 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	archive "pulsar/internal"
+	"sync/atomic"
+	"time"
 )
 
 const KB = 1024
@@ -30,6 +34,27 @@ func processArg(
 	return files, dirs, nil
 }
 
+func computeInputBytes(files, dirs []string) int64 {
+	var total int64
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil && info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	for _, d := range dirs {
+		_ = filepath.WalkDir(d, func(_ string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			if info, statErr := entry.Info(); statErr == nil && info.Mode().IsRegular() {
+				total += info.Size()
+			}
+			return nil
+		})
+	}
+	return total
+}
+
 func createV1(
 	path string,
 	files []string,
@@ -37,15 +62,12 @@ func createV1(
 	outputDir string,
 	numWorkers int,
 	codecStr string,
-	preset archive.CompressionMethod) (err error) {
+	preset archive.CompressionMethod,
+	quiet bool) (err error) {
 
 	codec, err := archive.ParseCodec(codecStr)
 	if err != nil {
 		return err
-	}
-
-	if err != nil {
-		return fmt.Errorf("CREATE::%w", err)
 	}
 
 	writer := archive.ArchiveWriterV1{}
@@ -53,15 +75,12 @@ func createV1(
 		return fmt.Errorf("CREATE::%w", err)
 	}
 
-	// f, err := os.Create("compress.prof")
-	// if err != nil {
-	// 	return err
-	// }
-
-	// if err := pprof.StartCPUProfile(f); err != nil {
-	// 	f.Close()
-	// 	return err
-	// }
+	totalBytes := computeInputBytes(files, dirs)
+	var doneBytes atomic.Int64
+	writer.Progress = &doneBytes
+	start := time.Now()
+	pb := startProgress("Compressing", totalBytes, &doneBytes, quiet)
+	defer pb.Stop()
 
 	defer func() {
 		if err != nil {
@@ -87,17 +106,14 @@ func createV1(
 		}
 	}
 
-	// if err := writer.AddFilesConcurrent(fileEntries, numWorkers); err != nil {
-	// 	pprof.StopCPUProfile()
-	// 	f.Close()
-	// 	return fmt.Errorf("CREATE::%w", err)
-	// }
-
-	// pprof.StopCPUProfile()
-	// f.Close()
-
+	archiveOut := writer.OutputFile.Name()
 	if err := writer.Close(); err != nil {
 		return err
+	}
+	pb.Stop()
+
+	if !quiet {
+		printCreateSummary(archiveOut, 1, codecStr, totalBytes, time.Since(start))
 	}
 
 	return nil
@@ -111,22 +127,20 @@ func createV2(
 	numWorkers int,
 	chunkSize uint32,
 	codec_str string,
-	preset archive.CompressionMethod) (err error) {
+	preset archive.CompressionMethod,
+	quiet bool) (err error) {
 
 	writer := archive.ArchiveWriterV2{}
 	if err := writer.CreateArchive(path, outputDir, chunkSize); err != nil {
 		return fmt.Errorf("CREATE::%w", err)
 	}
 
-	// f, err := os.Create("compress.prof")
-	// if err != nil {
-	// 	return err
-	// }
-
-	// if err := pprof.StartCPUProfile(f); err != nil {
-	// 	f.Close()
-	// 	return err
-	// }
+	totalBytes := computeInputBytes(files, dirs)
+	var doneBytes atomic.Int64
+	writer.Progress = &doneBytes
+	start := time.Now()
+	pb := startProgress("Compressing", totalBytes, &doneBytes, quiet)
+	defer pb.Stop()
 
 	defer func() {
 		if err != nil {
@@ -157,20 +171,36 @@ func createV2(
 		}
 	}
 
-	// if err := writer.AddFilesConcurrent(fileEntries, numWorkers); err != nil {
-	// 	pprof.StopCPUProfile()
-	// 	f.Close()
-	// 	return fmt.Errorf("CREATE::%w", err)
-	// }
-
-	// pprof.StopCPUProfile()
-	// f.Close()
-
+	archiveOut := writer.OutputFile.Name()
 	if err := writer.Close(); err != nil {
 		return err
 	}
+	pb.Stop()
+
+	if !quiet {
+		printCreateSummary(archiveOut, 2, codec_str, totalBytes, time.Since(start))
+	}
 
 	return nil
+}
+
+func printCreateSummary(archiveOut string, version int, codec string, origBytes int64, elapsed time.Duration) {
+	var archiveSize int64
+	if info, err := os.Stat(archiveOut); err == nil {
+		archiveSize = info.Size()
+	}
+
+	check := styleGreen(os.Stdout, "✓")
+	if origBytes > 0 && archiveSize > 0 {
+		ratio := float64(archiveSize) / float64(origBytes) * 100
+		fmt.Printf("%s Created %s (v%d, %s) — %s -> %s (%.1f%%) in %s\n",
+			check, archiveOut, version, codec,
+			formatSize(uint64(origBytes)), formatSize(uint64(archiveSize)), ratio,
+			elapsed.Round(time.Millisecond))
+		return
+	}
+	fmt.Printf("%s Created %s (v%d, %s) — %s in %s\n",
+		check, archiveOut, version, codec, formatSize(uint64(archiveSize)), elapsed.Round(time.Millisecond))
 }
 
 func create(
@@ -182,13 +212,13 @@ func create(
 	numWorkers int,
 	chunkSize uint32,
 	codec string,
-	preset archive.CompressionMethod) (err error) {
+	preset archive.CompressionMethod,
+	quiet bool) (err error) {
 
 	if numWorkers < 0 {
 		return fmt.Errorf("CREATE::invalid worker count")
 	} else if numWorkers == 0 {
 		numWorkers = archive.ResolveWorkers(numWorkers, codec)
-		// fmt.Printf("Workers assigned: %d", numWorkers)
 	}
 
 	if chunkSize > archive.MAXCHUNKSIZE/KB {
@@ -197,9 +227,9 @@ func create(
 
 	switch version {
 	case 1:
-		return createV1(path, files, dirs, outputDir, numWorkers, codec, preset)
+		return createV1(path, files, dirs, outputDir, numWorkers, codec, preset, quiet)
 	case 2:
-		return createV2(path, files, dirs, outputDir, numWorkers, chunkSize*KB, codec, preset)
+		return createV2(path, files, dirs, outputDir, numWorkers, chunkSize*KB, codec, preset, quiet)
 	default:
 		return fmt.Errorf("CREATE::invalid writer version")
 	}

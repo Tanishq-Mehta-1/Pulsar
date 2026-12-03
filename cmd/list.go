@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	archive "pulsar/internal"
 	"slices"
@@ -109,7 +110,7 @@ func printTree(node *TreeNode, prefix string) {
 
 		name := child.Name
 		if child.IsDir {
-			name += "/"
+			name = styleBlue(os.Stdout, name+"/")
 		}
 
 		fmt.Println(prefix + connector + name)

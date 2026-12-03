@@ -18,6 +18,7 @@ type ArchiveInfo struct {
 	FileCount          int
 	DirectoryCount     int
 	ChunkCount         int
+	Codecs             []string
 	CompressionMethods []string
 }
 
@@ -39,6 +40,7 @@ func getArchiveInfo(path string) (info ArchiveInfo, err error) {
 	info.ArchiveSize = stat.Size()
 
 	methods := make(map[archive.CompressionMethod]bool)
+	codecs := make(map[uint8]bool)
 
 	switch reader.Version {
 	case 1:
@@ -49,6 +51,7 @@ func getArchiveInfo(path string) (info ArchiveInfo, err error) {
 				info.OriginalSize += entry.OriginalSize
 				info.CompressedSize += entry.CompressedSize
 				methods[entry.CompressionMethod] = true
+				codecs[entry.Codec] = true
 
 			case archive.Directory:
 				info.DirectoryCount++
@@ -71,16 +74,22 @@ func getArchiveInfo(path string) (info ArchiveInfo, err error) {
 		for _, chunk := range reader.ChunksV2 {
 			info.CompressedSize += chunk.CompressedSize
 			methods[chunk.CompressionMethod] = true
+			codecs[chunk.Codec] = true
 		}
 
 	default:
 		return info, fmt.Errorf("INFO::unsupported archive version: %d", reader.Version)
 	}
 
+	for codec := range codecs {
+		info.Codecs = append(info.Codecs, formatCodec(codec))
+	}
+	slices.Sort(info.Codecs)
+
 	for method := range methods {
 		info.CompressionMethods = append(
 			info.CompressionMethods,
-			fmt.Sprint(method),
+			formatMethod(method),
 		)
 	}
 	slices.Sort(info.CompressionMethods)
@@ -88,9 +97,39 @@ func getArchiveInfo(path string) (info ArchiveInfo, err error) {
 	return info, nil
 }
 
+func formatCodec(codec uint8) string {
+	switch codec {
+	case archive.CodecStored:
+		return "stored"
+	case archive.CodecDeflate:
+		return "deflate"
+	case archive.CodecZstd:
+		return "zstd"
+	default:
+		return fmt.Sprintf("unknown(%d)", codec)
+	}
+}
+
+func formatMethod(method archive.CompressionMethod) string {
+	switch method {
+	case archive.Default:
+		return "balanced"
+	case archive.BestSpeed:
+		return "fast"
+	case archive.BestCompression:
+		return "max"
+	case archive.None:
+		return "none"
+	case archive.HuffmanOnly:
+		return "huffman"
+	default:
+		return fmt.Sprint(method)
+	}
+}
+
 func printArchiveInfo(info ArchiveInfo) {
-	fmt.Println("Pulsar Archive Information")
-	fmt.Println(strings.Repeat("─", 38))
+	fmt.Println(styleBold(os.Stdout, "Pulsar Archive Information"))
+	fmt.Println(styleDim(os.Stdout, strings.Repeat("─", 38)))
 
 	fmt.Printf("%-20s %s\n", "Archive:", info.Path)
 	fmt.Printf("%-20s v%d\n", "Format Version:", info.Version)
@@ -100,11 +139,11 @@ func printArchiveInfo(info ArchiveInfo) {
 
 	if info.OriginalSize > 0 {
 		ratio := float64(info.CompressedSize) / float64(info.OriginalSize) * 100
-		fmt.Printf("%-20s %.2f%%\n", "Compression Ratio:", ratio)
+		fmt.Printf("%-20s %.2f%% (%.2f%% saved)\n", "Compression Ratio:", ratio, 100-ratio)
 	}
 
-	fmt.Println("\nContents")
-	fmt.Println(strings.Repeat("─", 38))
+	fmt.Println("\n" + styleBold(os.Stdout, "Contents"))
+	fmt.Println(styleDim(os.Stdout, strings.Repeat("─", 38)))
 
 	fmt.Printf("%-20s %d\n", "Files:", info.FileCount)
 	fmt.Printf("%-20s %d\n", "Directories:", info.DirectoryCount)
@@ -113,10 +152,11 @@ func printArchiveInfo(info ArchiveInfo) {
 		fmt.Printf("%-20s %d\n", "Chunks:", info.ChunkCount)
 	}
 
-	fmt.Println("\nCompression")
-	fmt.Println(strings.Repeat("─", 38))
+	fmt.Println("\n" + styleBold(os.Stdout, "Compression"))
+	fmt.Println(styleDim(os.Stdout, strings.Repeat("─", 38)))
 
-	fmt.Printf("%-20s %s\n", "Methods:", strings.Join(info.CompressionMethods, ", "))
+	fmt.Printf("%-20s %s\n", "Codecs:", strings.Join(info.Codecs, ", "))
+	fmt.Printf("%-20s %s\n", "Presets:", strings.Join(info.CompressionMethods, ", "))
 	fmt.Printf("%-20s %s\n", "Integrity:", "CRC32 (IEEE)")
 }
 
