@@ -1,0 +1,96 @@
+.TH PLSR 1 "December 2026" "plsr 1.0.0" "User Commands"
+.SH NAME
+plsr \- fast, concurrent lossless file archiver
+.SH SYNOPSIS
+.B plsr
+.I command
+.RI [ arguments ]
+.RI [ flags ]
+.SH DESCRIPTION
+.B plsr
+(Pulsar) is a concurrent command-line archiver built around a custom binary archive format.
+It supports both file-level (V1) and multi-file chunked (V2) compression and extraction.
+In V2, small files are packed into shared chunks while large files are split across chunk boundaries for parallel I/O and O(1) selective extraction.
+.SH COMMANDS
+.TP
+.B create \fIarchive\fR \fIinput...\fR [\fIflags\fR]
+Create a new \fI.plsr\fR archive from one or more files and directories.
+.TP
+.B extract \fIarchive\fR [\fIpaths...\fR] [\fIflags\fR]
+Extract all or selected files and directory subtrees from an archive (auto-detects V1/V2 and per-chunk/entry codecs).
+When \fIpaths...\fR are specified in a V2 archive, only chunks touched by the selected entries are read and decompressed.
+.TP
+.B list \fIarchive\fR
+Display archive contents as a hierarchical tree.
+.TP
+.B info \fIarchive\fR
+Display archive metadata, format version, size savings, entry/chunk counts, codecs, presets, and CRC32 integrity status.
+.TP
+.B completion \fIbash|zsh|fish\fR
+Output a shell completion script to stdout.
+.TP
+.B version
+Print the version of \fBplsr\fR.
+.TP
+.B help [\fIcommand\fR]
+Display general or command-specific help.
+.SH OPTIONS
+.TP
+.BR \-o " " \fIdir\fR
+Output directory for created archives (\fBcreate\fR) or extracted files (\fBextract\fR). Defaults to the current directory.
+.TP
+.BR \-v " " \fI1|2\fR
+Archive format version for \fBcreate\fR: \fB1\fR (file-level) or \fB2\fR (multi-file chunked, default).
+.TP
+.BR \-\-workers " " \fIn\fR
+Number of concurrent compression or decompression workers. Defaults to \fB0\fR (auto-tuned per codec and CPU cores).
+.TP
+.BR \-\-chunk\-size " " \fIKB\fR
+Target chunk size in KB for V2 archives. Defaults to \fB4096\fR (4 MB); \fB0\fR enables dynamic chunk sizing.
+.TP
+.BR \-\-codec " " \fIname\fR
+Compression codec for \fBcreate\fR: \fBzstd\fR (default), \fBdeflate\fR, or \fBstored\fR.
+.TP
+.BR \-\-preset " " \fIlevel\fR
+Compression preset for \fBzstd\fR and \fBdeflate\fR: \fBfast\fR, \fBbalanced\fR (default), or \fBmax\fR.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress the interactive progress bar and completion summary on \fBcreate\fR and \fBextract\fR.
+.TP
+.BR \-h ", " \-\-help
+Show help for \fBplsr\fR or a specific subcommand.
+.TP
+.BR \-V ", " \-\-version
+Print version information.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+Runtime error (I/O, archive format, missing target path, or CRC32 verification failure).
+.TP
+.B 2
+Invalid command-line usage or unknown flags.
+.SH EXAMPLES
+.TP
+Create a V2 Zstd archive with default 4 MB chunks:
+.B plsr create backup.plsr ./project
+.TP
+Create a V2 archive with 8 MB chunks and max preset:
+.B plsr create backup.plsr ./project --codec=zstd --chunk-size=8192 --preset=max
+.TP
+Extract an entire archive into ./output:
+.B plsr extract backup.plsr -o ./output
+.TP
+Extract a single file and a directory subtree:
+.B plsr extract backup.plsr project/src/main.go project/docs/ -o ./output --workers 8
+.TP
+Inspect archive contents and metadata:
+.B plsr list backup.plsr
+.br
+.B plsr info backup.plsr
+.SH AUTHOR
+Tanishq Mehta
+.SH LICENSE
+MIT License. See LICENSE file for details.
